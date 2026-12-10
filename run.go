@@ -45,32 +45,30 @@ type StageLog struct {
 	Executions   []ExecutionLog  `json:"executions,omitempty"`
 }
 
-// ExecutionLog records one model call or validation attempt under a StageLog.
+// ExecutionLog records one worker or review attempt under a StageLog.
 type ExecutionLog struct {
-	Round      int              `json:"round,omitempty"`
-	Key        string           `json:"key,omitempty"`
-	Attempt    int              `json:"attempt"`
-	Role       Role             `json:"role"`
-	Model      string           `json:"model,omitempty"`
-	RequestID  string           `json:"request_id,omitempty"`
-	ElapsedMS  int64            `json:"elapsed_ms,omitempty"`
-	StartedAt  time.Time        `json:"started_at"`
-	FinishedAt time.Time        `json:"finished_at"`
-	Input      json.RawMessage  `json:"input,omitempty"`
-	Output     json.RawMessage  `json:"output,omitempty"`
-	RawText    string           `json:"raw_text,omitempty"`
-	Citations  []string         `json:"citations,omitempty"`
-	Usage      TokenUsage       `json:"usage,omitempty"`
-	Violation  *Violation       `json:"violation,omitempty"`
-	Verdict    *Verdict         `json:"verdict,omitempty"`
-	Coverage   *CoverageVerdict `json:"coverage,omitempty"`
-	Error      string           `json:"error,omitempty"`
+	Key        string          `json:"key,omitempty"`
+	Attempt    int             `json:"attempt"`
+	Role       Role            `json:"role"`
+	Model      string          `json:"model,omitempty"`
+	RequestID  string          `json:"request_id,omitempty"`
+	ElapsedMS  int64           `json:"elapsed_ms,omitempty"`
+	StartedAt  time.Time       `json:"started_at"`
+	FinishedAt time.Time       `json:"finished_at"`
+	Input      json.RawMessage `json:"input,omitempty"`
+	Output     json.RawMessage `json:"output,omitempty"`
+	RawText    string          `json:"raw_text,omitempty"`
+	Citations  []string        `json:"citations,omitempty"`
+	Usage      TokenUsage      `json:"usage,omitempty"`
+	Violation  *Violation      `json:"violation,omitempty"`
+	Verdict    *Verdict        `json:"verdict,omitempty"`
+	Error      string          `json:"error,omitempty"`
 }
 
 type runContextKey struct{}
 
 // RunView exposes safe, read-only access to the shared in-memory workflow model
-// so stages can read upstream results without passing raw payloads manually between stages.
+// so stages can read upstream results without manual payload relaying between stages.
 type RunView struct {
 	tracker *runTracker
 }
@@ -139,7 +137,7 @@ func (v *RunView) StageOutput(stageName string) (json.RawMessage, bool) {
 	return bytes.Clone(st.Output), true
 }
 
-// AcceptedItems returns a clone of the accepted items produced by a completed upstream Step or Explore stage.
+// AcceptedItems returns a clone of the accepted items produced by a completed upstream ModelStep.
 func (v *RunView) AcceptedItems(stageName string) ([]Item, bool) {
 	v.tracker.mu.RLock()
 	defer v.tracker.mu.RUnlock()
@@ -187,14 +185,14 @@ func (t *runTracker) withContext(ctx context.Context) context.Context {
 	return context.WithValue(ctx, runContextKey{}, t.view())
 }
 
-func (t *runTracker) recordStage(st StageLog, accepted []Item, degraded bool) {
+func (t *runTracker) recordStage(st StageLog, accepted []Item) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	idx := len(t.run.Stages)
 	t.run.Stages = append(t.run.Stages, st)
 	t.stageIndex[st.Name] = idx
 	t.run.TotalUsage.Add(st.Usage)
-	if degraded || len(st.ExcludedKeys) > 0 {
+	if len(st.ExcludedKeys) > 0 {
 		t.run.Degraded = true
 	}
 	if len(st.Output) > 0 && (st.Status == StatusCompleted || st.Status == StatusEmpty) {
@@ -260,17 +258,6 @@ func cloneExecutionLog(ex ExecutionLog) ExecutionLog {
 		v := *ex.Verdict
 		v.Violation = cloneViolation(ex.Verdict.Violation)
 		cp.Verdict = &v
-	}
-	if ex.Coverage != nil {
-		c := *ex.Coverage
-		if len(ex.Coverage.Gaps) > 0 {
-			c.Gaps = make([]CoverageGap, len(ex.Coverage.Gaps))
-			for i, g := range ex.Coverage.Gaps {
-				g.Task.Payload = bytes.Clone(g.Task.Payload)
-				c.Gaps[i] = g
-			}
-		}
-		cp.Coverage = &c
 	}
 	return cp
 }

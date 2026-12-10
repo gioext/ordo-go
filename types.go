@@ -17,10 +17,6 @@ var (
 	ErrInvalidItem = errors.New("ordo: invalid item envelope")
 	// ErrInvalidVerdict indicates a review verdict violated the fatal-violation contract.
 	ErrInvalidVerdict = errors.New("ordo: invalid verdict")
-	// ErrInvalidGap indicates a coverage gap violated the required missing-axis contract.
-	ErrInvalidGap = errors.New("ordo: invalid coverage gap")
-	// ErrDuplicateScope indicates a coverage supplement attempted to reissue an already explored scope.
-	ErrDuplicateScope = errors.New("ordo: duplicate exploration scope")
 )
 
 type fatalError struct {
@@ -61,14 +57,27 @@ func validateJSON(label string, raw json.RawMessage) error {
 	return nil
 }
 
-func validateItem(label string, item Item) error {
-	if strings.TrimSpace(item.Key) == "" {
-		return fmt.Errorf("%w: %s: key is required", ErrInvalidItem, label)
+func validateItems(items []Item) ([]Item, error) {
+	if len(items) == 0 {
+		return []Item{}, nil
 	}
-	if err := validateJSON(label+" payload", item.Payload); err != nil {
-		return fmt.Errorf("%w: %v", ErrInvalidItem, err)
+	normalized := make([]Item, len(items))
+	seen := make(map[string]struct{}, len(items))
+	for i, it := range items {
+		key := strings.TrimSpace(it.Key)
+		if key == "" {
+			return nil, fmt.Errorf("%w: item[%d]: key is required", ErrInvalidItem, i)
+		}
+		if err := validateJSON(fmt.Sprintf("item[%d] payload", i), it.Payload); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidItem, err)
+		}
+		if _, dup := seen[key]; dup {
+			return nil, fmt.Errorf("%w: duplicate item key %q", ErrInvalidItem, key)
+		}
+		seen[key] = struct{}{}
+		normalized[i] = Item{Key: key, Payload: it.Payload}
 	}
-	return nil
+	return normalized, nil
 }
 
 // OutcomeStatus classifies the business outcome of a workflow or stage execution.
@@ -83,17 +92,15 @@ const (
 	StatusError      OutcomeStatus = "error"
 )
 
-// StageKind identifies the fixed structural category of a registered stage.
+// StageKind identifies the category of a registered stage.
 type StageKind string
 
 const (
-	StageAction   StageKind = "action"
-	StageStep     StageKind = "step"
-	StageExplore  StageKind = "explore"
-	StageFinalize StageKind = "finalize"
+	StageFunc  StageKind = "func"
+	StageModel StageKind = "model"
 )
 
-// Item is the fixed outer envelope for every distributed target unit.
+// Item is one task unit queued for parallel execution in a Step.
 type Item struct {
 	Key     string          `json:"key"`
 	Payload json.RawMessage `json:"payload"`
@@ -188,48 +195,7 @@ func validateVerdict(v Verdict, allowDecline bool) error {
 	}
 }
 
-// CoverageGap represents a single fatal missing axis returned by a coverage evaluation.
-type CoverageGap struct {
-	MissingAxis         string `json:"missing_axis"`
-	ImpactOrRequirement string `json:"impact_or_requirement"`
-	Task                Item   `json:"task"`
-}
-
-// CoverageVerdict is the structured output of a pre-integration breadth evaluation.
-type CoverageVerdict struct {
-	Sufficient bool          `json:"sufficient"`
-	Reason     string        `json:"reason"`
-	Gaps       []CoverageGap `json:"gaps,omitempty"`
-}
-
-func validateCoverageVerdict(v CoverageVerdict) error {
-	if strings.TrimSpace(v.Reason) == "" {
-		return fmt.Errorf("%w: reason is required", ErrInvalidGap)
-	}
-	if v.Sufficient {
-		if len(v.Gaps) > 0 {
-			return fmt.Errorf("%w: sufficient coverage must not return gaps", ErrInvalidGap)
-		}
-		return nil
-	}
-	if len(v.Gaps) == 0 {
-		return fmt.Errorf("%w: insufficient coverage must return at least one gap", ErrInvalidGap)
-	}
-	for i, g := range v.Gaps {
-		if strings.TrimSpace(g.MissingAxis) == "" {
-			return fmt.Errorf("%w: gap[%d] missing_axis is required", ErrInvalidGap, i)
-		}
-		if strings.TrimSpace(g.ImpactOrRequirement) == "" {
-			return fmt.Errorf("%w: gap[%d] impact_or_requirement is required", ErrInvalidGap, i)
-		}
-		if err := validateItem(fmt.Sprintf("gap[%d].task", i), g.Task); err != nil {
-			return fmt.Errorf("%w: %v", ErrInvalidGap, err)
-		}
-	}
-	return nil
-}
-
-// StageResult passes the aggregate outcomes of a Step or Explore stage to SatisfiedFunc
+// StageResult passes the aggregate outcomes of a ModelStep to SatisfiedFunc
 // so sufficiency is always judged on the whole-stage denominator.
 type StageResult struct {
 	Accepted     []Item   `json:"accepted"`
@@ -241,10 +207,8 @@ type StageResult struct {
 type Role string
 
 const (
-	RoleWorker   Role = "worker"
-	RoleReview   Role = "review"
-	RoleCoverage Role = "coverage"
-	RoleFinalize Role = "finalize"
+	RoleWorker Role = "worker"
+	RoleReview Role = "review"
 )
 
 // Image holds raw image bytes and MIME type for multimodal (vision) model inputs
@@ -309,26 +273,30 @@ func (f ConnectorFunc) Call(ctx context.Context, req ModelRequest) (ModelRespons
 	return f(ctx, req)
 }
 
-// InputFunc selects or constructs the minimal input JSON for a stage from the shared RunView.
-// When omitted on a stage, Ordo uses run.LastOutput() automatically.
+// InputFunc builds the single input JSON payload for a single-task ModelStep from the shared RunView.
+// When both Input and Tasks are omitted on a ModelStep, Ordo runs a single task using run.LastOutput().
 type InputFunc func(ctx context.Context, run *RunView) (json.RawMessage, error)
 
-// ActionResult is returned by an ActionFunc.
-type ActionResult struct {
+// TasksFunc builds the queue of target Items to execute in parallel for a ModelStep from the shared RunView.
+type TasksFunc func(ctx context.Context, run *RunView) ([]Item, error)
+
+// FuncResult is returned by a RunFunc stage registered with AddFunc.
+type FuncResult struct {
 	Output json.RawMessage
 	Done   bool
 	Status OutcomeStatus
 	Reason string
 }
 
-// ActionFunc executes deterministic application logic (task splitting, aggregation,
-// image generation calls, diffing, or final business-data persistence) using the shared RunView.
-type ActionFunc func(ctx context.Context, run *RunView) (ActionResult, error)
+// RunFunc executes deterministic Go logic (pre-processing, aggregation, image generation calls,
+// diffing, or final business-data persistence) using the shared RunView.
+type RunFunc func(ctx context.Context, run *RunView) (FuncResult, error)
 
-// ValidateFunc performs deterministic mechanical validation at the LLM output boundary.
+// ValidateFunc performs deterministic value validation at the LLM output boundary
+// (schema structure and types are already verified automatically when OutputSchema is set).
 type ValidateFunc func(ctx context.Context, input, output json.RawMessage) (*Violation, error)
 
-// SatisfiedFunc evaluates whether the aggregate accepted outputs of a Step or Explore stage
+// SatisfiedFunc evaluates whether the aggregate accepted outputs of a ModelStep
 // satisfy the stage's business goal (denominator principle).
 type SatisfiedFunc func(ctx context.Context, result StageResult) (satisfied bool, reason string, err error)
 
