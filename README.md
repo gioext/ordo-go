@@ -1,54 +1,22 @@
 # ordo-go
 
-Go で AI システムを構築するための、Planner-Worker 型オーケストレーションライブラリです。  
-利用者が実装するのは **`Worker`** と **`Evaluator`**（およびゴール設定）だけに絞り、並列実行・待ち合わせ・JSON 配列の自動統合・工程内評価ループ・差し戻しといった進行制御をライブラリ内部へ隠蔽します。
+Go で **AI システム（定義済み計画・固定工程型）** を構築するための、オーケストレーション＆コネクタライブラリです。
 
 - モジュール: `github.com/gioext/ordo-go`
 - 動作環境: Go `1.27`（`mise.toml` で指定）
-- 外部依存: なし（Go 標準ライブラリのみ、特定 LLM SDK 非依存）
+- 外部依存: **なし**（Go 標準ライブラリのみ、公式 LLM SDK 非依存）
 
-## 基本概念
+## 設計思想と責務境界
 
-```mermaid
-flowchart TD
-    Start["NewOrdo(opts...) / AddStage / Run(ctx, inputJSON)"] --> Dispatch{"入力は JSON 配列?<br/>かつ !WithSingle"}
-    Dispatch -->|Yes| Pool["Worker Pool（goroutine並列 / 既定16）"]
-    Pool --> Join["JSON 配列へ自動統合"]
-    Dispatch -->|No| Single["Worker を 1 回実行<br/>(WithLoopback で nil なら素通し)"]
-    Join --> StageKind{"工程の種類"}
-    Single --> StageKind
-    StageKind -->|AddMechanicalStage| Next["次の工程へ"]
-    StageKind -->|AddStage（通常）| StageEval{"工程評価"}
-    StageEval -->|未達 & 上限内| Dispatch
-    StageEval -->|合格 / ContinueOnExhaustion| Next
-    StageEval -->|上限到達 & StopOnExhaustion| Incomplete["Outcome{Completed: false}"]
-    StageKind -->|AddStage + WithLoopback（任意）| LoopEval{"全体評価"}
-    LoopEval -->|未達 & 上限内| Back["指定工程（既定は先頭工程）へ差し戻し"]
-    Back --> Dispatch
-    LoopEval -->|合格 / ContinueOnExhaustion| Next
-    LoopEval -->|上限到達 & StopOnExhaustion| Incomplete
-    Next -->|末尾工程完了| Complete["Outcome{Completed: true}"]
-```
+AI システムでは、進行制御・共通プロンプト規約・外側 JSON 契約・異常分離・実行ログをライブラリ側へ完全に隠蔽し、アプリ側は **業務の 5 点（工程の順序・対象・仕事・完了条件・保存方法）** だけを宣言します。
 
-### 特徴
-- **JSON ベースの抽象入出力**: 工程間のデータ受け渡しはすべて `json.RawMessage` で行い、入出力境界で有効な JSON かを検証します。
-- **JSON 配列による自動並列・自動統合**: 工程への入力が JSON 配列 `[a, b, c]` の場合、内部 Planner が各要素に対して `Worker` を goroutine で並列実行（上限は初期化時に指定、デフォルト `16`）し、出力を元の順序で JSON 配列 `[outA, outB, outC]` へ自動統合します。
-- **配列をまとめて扱う工程**: 集計や状態保存など、配列を分解せず 1 回で処理したい工程には `WithSingle()` を指定します。
-- **3 種類の工程を統一的に組み立て**:
-  - **通常工程 (`AddStage`)**: ゴール記述と `Evaluator` が必須。評価未達時は同じ工程を再実行します。
-  - **全体評価・差し戻し工程 (`AddStage` + `WithLoopback`)**: 任意で登録可能。評価未達時は過去の工程（既定は先頭工程、`Verdict.NextStage` による動的指定も可）へ差し戻し、合格すれば後続工程（状態保存など）へ進みます。評価前の処理が不要なら `worker` に `nil` を渡せます。
-  - **機械的工程 (`AddMechanicalStage`)**: 状態保存や定型変換など、評価が不要な工程。
-- **上限到達時の進行ポリシー**: 工程ごとに `WithOnExhaustion(StopOnExhaustion)`（既定）または `WithOnExhaustion(ContinueOnExhaustion)` を指定できます。
-- **品質未達とシステムエラーの分離**:
-  - 評価不合格や試行上限到達による未達は `Outcome{Completed: false}`（`err == nil`）として返し、すべての不合格理由を `Outcome.Reason` / `Failures` / `History` に構造化して残します。
-  - 通信エラー・不正 JSON・評価理由欠落・不正な差し戻し先・`context.Context` キャンセルなどのシステムエラーは再試行せず即座に `error` を返します。
-- **状態収束型**: チェックポイントや途中復元機構を持たず、毎回の入力 JSON から目標状態へ収束させます。状態保存はアプリ側の責務として通常工程（`AddMechanicalStage` 等）または `Run` 後の処理で行います。
-
-## インストール
-
-```bash
-go get github.com/gioext/ordo-go
-```
+| 責務 | `ordo-go`（ライブラリ側） | アプリ側 |
+|---|---|---|
+| **進行・並列・ループ** | 上流確定・一方通行の実行（逆流・モグラ叩き禁止）、共有セマフォ（既定 16）、機械検証優先、同一対象の最大 3 試行と引き継ぎ、不採用（`decline`）即確定、探索巡数上限（最大 2 巡）、最終工程 1 回整形＋1 回機械検証のみ | 工程の順序・対象分解・集約・業務固有の機械検証（`Validate`）と完了条件（`Satisfied`）の宣言のみ |
+| **共通プロンプトと入出力契約** | 4 ロール（`worker` / `review` / `coverage` / `finalize`）の共通規約付与、プロンプトキャッシュ向け固定プレフィックス構成、修正時の最小 `correction` 注入（過去履歴遮断）、`Verdict` / `CoverageVerdict` の出力 JSON Schema・デコード・厳格検証 | 業務固有の `Goal` / `Instruction` / `Criteria` / ペイロード `OutputSchema` / 前提 JSON のみ指定 |
+| **管理データモデルとログ** | 1 実行全体の `WorkflowRun`（実行 ID・工程・分散要素・全試行・トークン使用量・除外・結果/エラー）を管理し、`RunFromContext(ctx)` で読み取り専用共有。リアルタイム `EventSink`（`NewJSONLSink`）と完了時 `RunLogSink` を提供。**LLM には `WorkflowRun` 全体を渡さず必要最小限のみ渡す** | 必要な上流確定出力だけ `RunFromContext(ctx)` から取り出す。ログ出力先を注入。**業務データの永続化は完全にアプリ側の責務** |
+| **異常分離と分母の原則** | 個別対象の異常（タイムアウト・404・429/5xx・応答形式異常・不正 `Verdict`）は上限超過で除外スキップし工程を続行。`ordo.Fatal(err)`・親 `ctx.Err()`・設定不備のみ即時停止。成立判定は工程全体の採用済み総和（分母の原則）で行う | 独自コネクタ等で基盤障害のみ `ordo.Fatal(err)` でラップ。業務的な成立条件を `Satisfied` で定義 |
+| **LLM・画像接続** | `ordo.Connector` ベースインターフェース＋組み込みプロバイダ 4 種（`cloudflare` / `openai` / `anthropic` / `google`）を共通の `Model(name, opts...)` で提供（GPT / Claude / Gemini / GPT Images / NanoBanana3） | 認証情報・モデル名・パラメータを指定。必要なら `ordo.Connector` を実装して独自プラグイン追加 |
 
 ## クイックスタート
 
@@ -59,154 +27,147 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"strings"
+	"os"
 
 	"github.com/gioext/ordo-go"
+	"github.com/gioext/ordo-go/connector/cloudflare"
 )
 
 func main() {
-	type savedResult struct {
-		Words  []string `json:"words"`
-		Stored bool     `json:"stored"`
+	// 1. プロバイダクライアント作成（Cloudflare / OpenAI / Anthropic / Google すべて同じ Model(name) API）
+	cf, err := cloudflare.New(os.Getenv("CF_ACCOUNT_ID"), os.Getenv("CF_AI_API_TOKEN"))
+	if err != nil {
+		panic(err)
 	}
-
-	o, err := ordo.NewOrdo(ordo.WithParallelism(16))
+	workerModel, err := cf.Model("openai/gpt-6-luna")
+	if err != nil {
+		panic(err)
+	}
+	reviewModel, err := cf.Model("anthropic/claude-sonnet-5.5")
 	if err != nil {
 		panic(err)
 	}
 
-	// 工程1: JSON 配列入力が自動で要素ごとに並列実行され、結果が JSON 配列へ統合される
-	if err := o.AddStage(
-		"uppercase",
-		"all words are converted to uppercase",
-		ordo.WorkerFunc(func(_ context.Context, input json.RawMessage, fb *ordo.Feedback) (json.RawMessage, error) {
-			var word string
-			if err := json.Unmarshal(input, &word); err != nil {
-				return nil, err
-			}
-			return json.Marshal(strings.ToUpper(word))
-		}),
-		ordo.EvaluatorFunc(func(_ context.Context, _ string, output json.RawMessage) (ordo.Verdict, error) {
-			var words []string
-			if err := json.Unmarshal(output, &words); err != nil {
-				return ordo.Verdict{}, err
-			}
-			for _, w := range words {
-				if w != strings.ToUpper(w) {
-					return ordo.Verdict{Pass: false, Reason: "word not uppercased"}, nil
-				}
-			}
-			return ordo.Verdict{Pass: true, Reason: "all words uppercased"}, nil
-		}),
-	); err != nil {
-		panic(err)
-	}
-
-	// 工程2（任意）: 全体評価工程。未達なら "uppercase" へ差し戻し、合格なら次の保存工程へ進む
-	if err := o.AddStage(
-		"workflow-eval",
-		"converted words are ready to persist",
-		nil, // 評価前の処理が不要な場合は nil で前工程出力をそのまま評価
-		ordo.EvaluatorFunc(func(_ context.Context, _ string, output json.RawMessage) (ordo.Verdict, error) {
-			var words []string
-			if err := json.Unmarshal(output, &words); err != nil {
-				return ordo.Verdict{}, err
-			}
-			if len(words) == 0 {
-				return ordo.Verdict{Pass: false, Reason: "no words to store"}, nil
-			}
-			return ordo.Verdict{Pass: true, Reason: "ready to persist"}, nil
-		}),
-		ordo.WithLoopback("uppercase"),
-	); err != nil {
-		panic(err)
-	}
-
-	// 工程3: 機械的な状態保存工程（全体評価を通過したときだけ実行・配列全体を 1 回で受け取る）
-	if err := o.AddMechanicalStage(
-		"persist",
-		ordo.WorkerFunc(func(_ context.Context, input json.RawMessage, _ *ordo.Feedback) (json.RawMessage, error) {
-			var words []string
-			if err := json.Unmarshal(input, &words); err != nil {
-				return nil, err
-			}
-			return json.Marshal(savedResult{Words: words, Stored: true})
-		}),
-		ordo.WithSingle(),
-	); err != nil {
-		panic(err)
-	}
-
-	outcome, err := o.Run(context.Background(), json.RawMessage(`["alpha","beta"]`))
+	// 2. ワークフロー構築（全パラメータにデフォルト値あり、With* で上書き可能）
+	wf, err := ordo.New(
+		ordo.WithParallelism(16),
+		ordo.WithDefaultConnector(workerModel),
+		ordo.WithDefaultReviewConnector(reviewModel),
+		ordo.WithContext(json.RawMessage(`{"theme":"pillows"}`)),
+		ordo.WithEventSink(ordo.NewJSONLSink(os.Stderr)),
+	)
 	if err != nil {
 		panic(err)
 	}
-	fmt.Printf("completed=%v output=%s\n", outcome.Completed, outcome.Output)
+
+	// 3. 工程を登録（AddAction / AddStep / AddExplore / AddFinalize の 4 種のみ）
+	_ = wf.AddStep(ordo.Step{
+		Name:         "extract",
+		Goal:         "Extract normalized product attributes",
+		Instruction:  "Extract factual price and washability from the product input.",
+		OutputSchema: json.RawMessage(`{"type":"object","additionalProperties":false,"required":["price"],"properties":{"price":{"type":"integer"}}}`),
+		Review: &ordo.Review{
+			Criteria: "Price must be supported by the supplied input without fabrication.",
+		},
+		Satisfied: ordo.RequireAtLeast(1),
+	})
+
+	_ = wf.AddFinalize(ordo.Finalize{
+		Name:        "polish",
+		Goal:        "Format accepted entries consistently",
+		Instruction: "Normalize spacing and labels without altering numbers or facts.",
+		Validate: func(_ context.Context, _, out json.RawMessage, _ []ordo.Image) (*ordo.Violation, error) {
+			if len(out) == 0 {
+				return &ordo.Violation{Kind: ordo.ViolationMechanical, Location: "output", ImpactOrRequirement: "empty output"}, nil
+			}
+			return nil, nil
+		},
+	})
+
+	// 最終検証を通過した場合のみ実行される業務データ保存 Action
+	_ = wf.AddAction("save", func(ctx context.Context, input json.RawMessage) (ordo.ActionResult, error) {
+		view, _ := ordo.RunFromContext(ctx)
+		fmt.Printf("saving run=%s\n", view.RunID())
+		return ordo.ActionResult{Output: input, Reason: "saved"}, nil
+	})
+
+	// 4. 実行（完了・縮退・未達・エラーに関わらず WorkflowRun 管理データモデルを返す）
+	run, err := wf.Run(context.Background(), json.RawMessage(`[{"key":"p1","payload":{"name":"Model A"}}]`))
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("status=%s degraded=%v tokens_in=%d\n", run.Status, run.Degraded, run.TotalUsage.InputTokens)
 }
 ```
 
-## API リファレンス
+## 組み込みコネクタプラグイン（統一 `Provider.Model` API）
 
-### 公開インターフェース
+すべての接続先が共通の `connector.Provider`（`Model(name string, opts ...connector.ModelOption) (ordo.Connector, error)`）を実装し、モデル名からプロトコル（GPT / Claude / Gemini / GPT Images / NanoBanana3）を自動判別します。
 
 ```go
-// Worker は 1 単位の入力 JSON を処理して出力 JSON を返す。
-// 再実行時（工程内リトライまたは差し戻し）は feedback に前回出力と不合格理由が渡される（初回は nil）。
-type Worker interface {
-	Work(ctx context.Context, input json.RawMessage, feedback *Feedback) (json.RawMessage, error)
-}
+// Cloudflare AI Gateway
+cf, _     := cloudflare.New(accountID, cfToken)
+luna, _   := cf.Model("openai/gpt-6-luna")
+sonnet, _ := cf.Model("anthropic/claude-sonnet-5.5")
+neon, _   := cf.Model("google/gemini-4-neon")
+img1, _   := cf.Model("openai/gpt-image-2.6-sunburst")
+img2, _   := cf.Model("google/nano-banana-3")
 
-// Evaluator は設定された goal に対して出力 JSON を評価し、Verdict を返す。
-type Evaluator interface {
-	Evaluate(ctx context.Context, goal string, output json.RawMessage) (Verdict, error)
-}
+// 各社 Direct API（同じモデル表記でそのまま利用可能）
+oai, _    := openai.New(openaiKey)
+luna, _   := oai.Model("openai/gpt-6-luna")
+img1, _   := oai.Model("openai/gpt-image-2.6-sunburst")
+
+anth, _   := anthropic.New(anthropicKey)
+sonnet, _ := anth.Model("anthropic/claude-sonnet-5.5")
+
+goog, _   := google.New(geminiKey)
+neon, _   := goog.Model("google/gemini-4-neon")
+img2, _   := goog.Model("google/nano-banana-3")
 ```
 
-関数で直接実装するためのアダプターとして `WorkerFunc`・`EvaluatorFunc` を提供します。
+アプリ側で独自のコネクタを追加する場合は、`ordo.Connector`（`Call(ctx context.Context, req ordo.ModelRequest) (ordo.ModelResponse, error)`）を実装するだけです。
 
-### 初期化・工程登録・実行
+## デフォルトパラメータと変更オプション
 
-```go
-o, err := ordo.NewOrdo(opts...)
-err = o.AddStage(name, goal, worker, evaluator, stageOpts...)
-err = o.AddMechanicalStage(name, worker, stageOpts...)
-outcome, err := o.Run(ctx, inputJSON)
+| パラメータ | デフォルト | 変更手段 |
+|---|---|---|
+| 並列数上限 | `DefaultParallelism = 16` | `WithParallelism(n)` |
+| 同一対象の最大試行回数 | `DefaultMaxAttempts = 3` | `WithMaxAttempts(n)` / `Step.MaxAttempts` |
+| 探索の総巡数上限（初回含む） | `DefaultExploreMaxRounds = 2`（初回 1＋補完 1） | `WithDefaultExploreMaxRounds(n)` / `Explore.MaxRounds` |
+| 1 回のモデル呼び出しタイムアウト | `DefaultCallTimeout = 300s` | `WithCallTimeout(d)` / 各工程の `CallTimeout` |
+| 既定思考レベル | コネクタ既定 `high`（`ordo` 側は未上書きでコネクタ尊重） | `connector.WithThinking` / `WithDefaultThinking` / 各工程の `Thinking` |
+| コネクタ HTTP タイムアウト | `0`（呼び出し元 `ctx` デッドラインに連動） | 各プロバイダの `WithTimeout(d)` |
+| コネクタ最大出力トークン | `DefaultMaxOutputTokens = 128000`（GPT / Claude / Gemini 共通） | `connector.WithMaxOutputTokens(n)` |
+| Claude プロンプトキャッシュ | `true`（`ephemeral`） | `connector.WithPromptCache(bool)` |
+| 画像アスペクト比 / 品質 / 解像度 | `16:9` / `high` / `1K` | `connector.WithAspectRatio` / `WithImageQuality` / `WithImageResolution` |
+
+## ディレクトリ構成
+
+```text
+ordo-go/
+├── go.mod
+├── mise.toml
+├── README.md
+├── ordo.go              # 公開エントリ（New / Options / AddAction / AddStep / AddExplore / AddFinalize / Run）
+├── types.go             # 公開契約型（Item / Violation / Verdict / Coverage / Connector / Errors / 関数型）
+├── run.go               # 管理データモデル & 観測性（WorkflowRun / RunView / RunFromContext / EventSink / NewJSONLSink）
+├── runtime.go           # 進行エンジン（Action / Step / Explore / Finalize 実行）
+├── prompt.go            # 4ロール共通プロンプト規約・キャッシュ用固定プレフィックス・Verdict/Coverageデコーダ
+├── ordo_test.go
+├── example_test.go
+├── internal/
+│   ├── pool/            # 共有セマフォ並列プール
+│   ├── budget/          # 対象キー別試行回数予算
+│   └── protocol/        # GPT / Claude / Gemini / GPT Images / NanoBanana3 プロトコル変換・HTTP・PNG正規化
+└── connector/           # 公開コネクタプラグイン群（統一 Provider.Model API）
+    ├── provider.go
+    ├── provider_test.go
+    ├── cloudflare/
+    ├── openai/
+    ├── anthropic/
+    └── google/
 ```
-
-### オプションと既定値
-
-| オプション | 対象 | 既定値 | 説明 |
-|---|---|---|---|
-| `WithParallelism(n)` | `NewOrdo` | `16` (`DefaultParallelism`) | Worker の最大同時 goroutine 数（`0` 指定時は既定値） |
-| `WithMaxStageRounds(n)` | `NewOrdo` | `3` (`DefaultMaxStageRounds`) | 通常工程あたりの最大評価ラウンド数（初回＋再実行 2 回） |
-| `WithMaxLoopbackRounds(n)` | `NewOrdo` | `3` (`DefaultMaxLoopbackRounds`) | 差し戻し工程（`WithLoopback`）あたりの最大評価ラウンド数（初回＋差し戻し 2 回） |
-| `WithLoopback(targetStage)` | `AddStage` | 無効 | 未達時に過去の登録済み工程へ差し戻す（空文字なら先頭工程）。`worker` に `nil` を渡すと前工程出力をそのまま評価 |
-| `WithSingle()` | `AddStage` / `AddMechanicalStage` | `false` | JSON 配列入力でも分解せず、そのまま 1 回 `Worker` を実行する |
-| `WithOnExhaustion(policy)` | `AddStage` / `AddMechanicalStage` | `StopOnExhaustion` | 評価の上限到達時に停止するか（`StopOnExhaustion`）、未達理由を残して次工程へ進むか（`ContinueOnExhaustion`） |
-
-### 差し戻し先の動的指定 (`Verdict.NextStage`)
-
-`WithLoopback` を付けた工程の `Evaluator` が `Verdict{Pass: false, Reason: "...", NextStage: "refine"}` を返すと、`WithLoopback` の既定ターゲットを上書きして、より手前の登録済み工程 `"refine"` へその工程の入力 JSON と `Feedback{FromLoopback: true, FromStage: ...}` を渡して差し戻します。未登録名の場合は `ErrUnknownStage`、自身以降の工程名の場合は `ErrInvalidConfig` を返します。
-
-### 評価結果と不合格理由の保持
-
-`Verdict.Reason` は合否にかかわらず必須です（空文字の場合は `ErrEmptyReason`）。  
-`Run` が返す `Outcome` には以下の情報がすべて JSON シリアライズ可能な形で残ります。
-
-- `Outcome.Completed`: 登録した全工程を完了したか
-- `Outcome.Output`: 最終出力 JSON
-- `Outcome.Reason`: 最終的な完了理由または打ち切り理由
-- `Outcome.History`: 各工程の実行結果（`Evaluated`, `Loopback`, `ParallelItems`, `Rounds`, `Verdict`, `RoundHistory`）
-- `Outcome.Failures`: 通常工程・差し戻し工程で発生した全評価不合格の記録
-
-### センチネルエラー
-
-| エラー | 発生条件 |
-|---|---|
-| `ErrInvalidConfig` | 必須引数欠落、工程名空・重複、工程 0 件での `Run`、先頭工程や機械的工程への `WithLoopback`、自身以降への `Verdict.NextStage`、負の上限値、不正な `ExhaustionPolicy` |
-| `ErrInvalidJSON` | `Run` への入力または `Worker` の出力が有効な JSON でない |
-| `ErrEmptyReason` | `Evaluator` が空の `Verdict.Reason` を返した |
-| `ErrUnknownStage` | `WithLoopback` または `Verdict.NextStage` に未登録の工程名が指定された |
 
 ## 開発・テスト
 
