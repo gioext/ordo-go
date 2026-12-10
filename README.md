@@ -154,16 +154,16 @@ ordo-go/
 ├── run.go               # 管理データモデル & 観測性（WorkflowRun / RunView / RunFromContext / EventSink / NewJSONLSink）
 ├── runtime.go           # 進行エンジン（Action / Step / Explore / Finalize 実行）
 ├── prompt.go            # 4ロール共通プロンプト規約・キャッシュ用固定プレフィックス・Verdict/Coverageデコーダ
-├── ordo_test.go
-├── example_test.go
+├── e2e_test.go          # 実接続 E2E テスト（//go:build integration）
 ├── internal/
 │   ├── pool/            # 共有セマフォ並列プール
 │   ├── budget/          # 対象キー別試行回数予算
 │   └── protocol/        # GPT / Claude / Gemini / GPT Images / NanoBanana3 プロトコル変換・HTTP・PNG正規化
 └── connector/           # 公開コネクタプラグイン群（統一 Provider.Model API）
     ├── provider.go
-    ├── provider_test.go
     ├── cloudflare/
+    │   ├── cloudflare.go
+    │   └── boundary_test.go # 実接続境界テスト（//go:build integration）
     ├── openai/
     ├── anthropic/
     └── google/
@@ -172,6 +172,10 @@ ordo-go/
 ## 開発・テスト
 
 ```bash
-go vet ./...
-go test -race -v ./...
+# 静的解析・ビルド確認（オフライン）
+go vet -tags=integration ./...
+go test -tags=integration -run=^$ ./...
+
+# 実環境への境界テスト・E2E テスト（Cloudflare 認証情報が必要・推論利用料が発生）
+CF_ACCOUNT_ID=... CF_AI_API_TOKEN=... go test -tags=integration -race -v ./...
 ```
