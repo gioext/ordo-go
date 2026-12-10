@@ -23,18 +23,12 @@ const (
 )
 
 type config struct {
-	parallelism             int
-	maxAttempts             int
-	defaultExploreMaxRounds int
-	callTimeout             time.Duration
-	defaultConnector        Connector
-	defaultReviewConnector  Connector
-	workerThinking          ThinkingLevel
-	reviewThinking          ThinkingLevel
-	sharedContext           json.RawMessage
-	eventSink               EventSink
-	runLogSink              RunLogSink
-	runID                   string
+	parallelism            int
+	maxAttempts            int
+	callTimeout            time.Duration
+	defaultConnector       Connector
+	defaultReviewConnector Connector
+	sharedContext          json.RawMessage
 }
 
 // Option configures an Ordo workflow instance at initialization.
@@ -54,13 +48,6 @@ func WithMaxAttempts(n int) Option {
 	}
 }
 
-// WithDefaultExploreMaxRounds overrides DefaultExploreMaxRounds (total rounds including initial; 0 uses default).
-func WithDefaultExploreMaxRounds(n int) Option {
-	return func(c *config) {
-		c.defaultExploreMaxRounds = n
-	}
-}
-
 // WithCallTimeout overrides DefaultCallTimeout for each individual model call (0 uses default).
 func WithCallTimeout(d time.Duration) Option {
 	return func(c *config) {
@@ -68,7 +55,7 @@ func WithCallTimeout(d time.Duration) Option {
 	}
 }
 
-// WithDefaultConnector sets the fallback execution Connector for Steps and Finalize stages.
+// WithDefaultConnector sets the fallback execution Connector for Step and Finalize stages.
 func WithDefaultConnector(conn Connector) Option {
 	return func(c *config) {
 		c.defaultConnector = conn
@@ -82,46 +69,16 @@ func WithDefaultReviewConnector(conn Connector) Option {
 	}
 }
 
-// WithDefaultThinking optionally overrides the connector's default thinking level at workflow scope.
-// Passing ThinkingDefault leaves the connector's own configured thinking level intact.
-func WithDefaultThinking(worker, review ThinkingLevel) Option {
-	return func(c *config) {
-		c.workerThinking = worker
-		c.reviewThinking = review
-	}
-}
-
 // WithContext sets an immutable JSON shared context placed in the cached system prompt prefix
-// and exposed via RunFromContext(ctx).SharedContext().
+// and exposed via RunView.SharedContext().
 func WithContext(ctxJSON json.RawMessage) Option {
 	return func(c *config) {
 		c.sharedContext = bytes.Clone(ctxJSON)
 	}
 }
 
-// WithEventSink registers a real-time structured event sink for AI execution logging.
-func WithEventSink(sink EventSink) Option {
-	return func(c *config) {
-		c.eventSink = sink
-	}
-}
-
-// WithRunLogSink registers a sink that receives the full WorkflowRun snapshot when Run ends.
-func WithRunLogSink(sink RunLogSink) Option {
-	return func(c *config) {
-		c.runLogSink = sink
-	}
-}
-
-// WithRunID sets a fixed execution identifier (a random hex ID is generated when omitted).
-func WithRunID(id string) Option {
-	return func(c *config) {
-		c.runID = id
-	}
-}
-
 // Step defines a standard one-target-one-task stage supporting automatic single or parallel execution,
-// mechanical-first validation, fatal-violation review, bounded revision, and per-item degradation.
+// mechanical-first validation, fatal-violation review, bounded revision, and per-item exclusion.
 type Step struct {
 	Name         string
 	Goal         string
@@ -129,48 +86,37 @@ type Step struct {
 	Instruction  string
 	OutputSchema json.RawMessage
 	StageContext json.RawMessage
-	Thinking     ThinkingLevel
-	AspectRatio  AspectRatio
 	WebSearch    bool
-	SelectInput  SelectInputFunc
-	SelectImages SelectImagesFunc
+	Input        InputFunc
 	Validate     ValidateFunc
 	Review       *Review
 	Satisfied    SatisfiedFunc
-	AttemptScope string
 	MaxAttempts  int
-	CallTimeout  time.Duration
 }
 
 // Review configures the independent fatal-violation reviewer for a Step.
 type Review struct {
 	Connector    Connector
 	Criteria     string
-	Thinking     ThinkingLevel
 	AllowDecline bool
-	CallTimeout  time.Duration
 }
 
-// Explore defines a bounded breadth-controlled exploration stage (initial round ->
-// pre-integration coverage check -> supplementary rounds up to MaxRounds total rounds).
+// Explore defines a bounded breadth-controlled exploration stage:
+// run a single Step -> evaluate breadth once before integration -> run supplementary round(s) up to MaxRounds.
 type Explore struct {
-	Name         string
-	Goal         string
-	Build        func(b *ExploreBuilder) error
-	Coverage     Coverage
-	MaxRounds    int // Total exploration rounds including initial round (0 uses DefaultExploreMaxRounds = 2).
-	AllowRevisit bool
-	SelectInput  SelectInputFunc
-	Satisfied    SatisfiedFunc
+	Name      string
+	Step      Step
+	Coverage  Coverage
+	MaxRounds int // Total exploration rounds including initial round (0 uses DefaultExploreMaxRounds = 2).
+	Satisfied SatisfiedFunc
 }
 
 // Coverage configures the pre-integration breadth evaluator for an Explore stage.
 type Coverage struct {
-	Connector    Connector
-	Criteria     string
-	StageContext json.RawMessage
-	Thinking     ThinkingLevel
-	CallTimeout  time.Duration
+	Connector         Connector
+	Criteria          string
+	TaskPayloadSchema json.RawMessage // Required JSON Schema for supplementary gaps[].task.payload.
+	StageContext      json.RawMessage
 }
 
 // Finalize defines the single-pass final polishing stage (1 polish pass -> 1 mechanical check only).
@@ -182,9 +128,7 @@ type Finalize struct {
 	Instruction  string
 	OutputSchema json.RawMessage
 	StageContext json.RawMessage
-	Thinking     ThinkingLevel
-	CallTimeout  time.Duration
-	SelectInput  SelectInputFunc
+	Input        InputFunc
 	Validate     ValidateFunc
 }
 
@@ -211,14 +155,8 @@ func New(opts ...Option) (*Ordo, error) {
 	if cfg.maxAttempts < 0 {
 		return nil, fmt.Errorf("%w: maxAttempts must be >= 0", ErrInvalidConfig)
 	}
-	if cfg.defaultExploreMaxRounds < 0 {
-		return nil, fmt.Errorf("%w: defaultExploreMaxRounds must be >= 0", ErrInvalidConfig)
-	}
 	if cfg.callTimeout < 0 {
 		return nil, fmt.Errorf("%w: callTimeout must be >= 0", ErrInvalidConfig)
-	}
-	if !cfg.workerThinking.isValid() || !cfg.reviewThinking.isValid() {
-		return nil, fmt.Errorf("%w: invalid default thinking level", ErrInvalidConfig)
 	}
 	if len(cfg.sharedContext) > 0 {
 		if err := validateJSON("shared context", cfg.sharedContext); err != nil {
@@ -231,9 +169,6 @@ func New(opts ...Option) (*Ordo, error) {
 	}
 	if cfg.maxAttempts == 0 {
 		cfg.maxAttempts = DefaultMaxAttempts
-	}
-	if cfg.defaultExploreMaxRounds == 0 {
-		cfg.defaultExploreMaxRounds = DefaultExploreMaxRounds
 	}
 	if cfg.callTimeout == 0 {
 		cfg.callTimeout = DefaultCallTimeout
@@ -256,7 +191,7 @@ func (o *Ordo) reserveName(name string) error {
 	return nil
 }
 
-// AddAction registers a deterministic code stage (task splitting, aggregation, diffing, or final persistence).
+// AddAction registers a deterministic code stage (splitting, aggregation, image generation, or persistence).
 // Actions may be registered before or after AddFinalize.
 func (o *Ordo) AddAction(name string, fn ActionFunc) error {
 	if fn == nil {
@@ -273,7 +208,7 @@ func (o *Ordo) AddAction(name string, fn ActionFunc) error {
 	return nil
 }
 
-// AddStep registers a standard evaluated stage (single or parallel per-item execution with bounded retries and degradation).
+// AddStep registers a standard evaluated stage (single or parallel per-item execution).
 func (o *Ordo) AddStep(step Step) error {
 	if o.hasFinalized {
 		return fmt.Errorf("%w: cannot register Step %q after Finalize; only Action stages may follow Finalize", ErrInvalidConfig, step.Name)
@@ -364,29 +299,11 @@ func (o *Ordo) validateStep(s Step) (Step, error) {
 			return Step{}, fmt.Errorf("%w: %v", ErrInvalidConfig, err)
 		}
 	}
-	if !s.Thinking.isValid() {
-		return Step{}, fmt.Errorf("%w: step %q has invalid thinking level %q", ErrInvalidConfig, s.Name, s.Thinking)
-	}
-	if s.Thinking == ThinkingDefault {
-		s.Thinking = o.cfg.workerThinking
-	}
-	if !s.AspectRatio.isValid() {
-		return Step{}, fmt.Errorf("%w: step %q has invalid aspect ratio %q", ErrInvalidConfig, s.Name, s.AspectRatio)
-	}
 	if s.MaxAttempts < 0 {
 		return Step{}, fmt.Errorf("%w: step %q MaxAttempts must be >= 0", ErrInvalidConfig, s.Name)
 	}
 	if s.MaxAttempts == 0 {
 		s.MaxAttempts = o.cfg.maxAttempts
-	}
-	if s.CallTimeout < 0 {
-		return Step{}, fmt.Errorf("%w: step %q CallTimeout must be >= 0", ErrInvalidConfig, s.Name)
-	}
-	if s.CallTimeout == 0 {
-		s.CallTimeout = o.cfg.callTimeout
-	}
-	if strings.TrimSpace(s.AttemptScope) == "" {
-		s.AttemptScope = s.Name
 	}
 	if s.Review != nil {
 		rev := *s.Review
@@ -399,23 +316,63 @@ func (o *Ordo) validateStep(s Step) (Step, error) {
 		if strings.TrimSpace(rev.Criteria) == "" {
 			return Step{}, fmt.Errorf("%w: step %q Review requires Criteria", ErrInvalidConfig, s.Name)
 		}
-		if !rev.Thinking.isValid() {
-			return Step{}, fmt.Errorf("%w: step %q Review has invalid thinking level %q", ErrInvalidConfig, s.Name, rev.Thinking)
-		}
-		if rev.Thinking == ThinkingDefault {
-			rev.Thinking = o.cfg.reviewThinking
-		}
-		if rev.CallTimeout < 0 {
-			return Step{}, fmt.Errorf("%w: step %q Review CallTimeout must be >= 0", ErrInvalidConfig, s.Name)
-		}
-		if rev.CallTimeout == 0 {
-			rev.CallTimeout = o.cfg.callTimeout
-		}
 		s.Review = &rev
 	}
 	s.OutputSchema = bytes.Clone(s.OutputSchema)
 	s.StageContext = bytes.Clone(s.StageContext)
 	return s, nil
+}
+
+func (o *Ordo) validateExplore(exp Explore) (*compiledExplore, error) {
+	if strings.TrimSpace(exp.Name) == "" {
+		return nil, fmt.Errorf("%w: explore name is required", ErrInvalidConfig)
+	}
+	if strings.TrimSpace(exp.Step.Name) == "" {
+		exp.Step.Name = exp.Name
+	}
+	step, err := o.validateStep(exp.Step)
+	if err != nil {
+		return nil, err
+	}
+	exp.Step = step
+
+	if exp.MaxRounds < 0 {
+		return nil, fmt.Errorf("%w: explore %q MaxRounds must be >= 0", ErrInvalidConfig, exp.Name)
+	}
+	if exp.MaxRounds == 0 {
+		exp.MaxRounds = DefaultExploreMaxRounds
+	}
+
+	cov := exp.Coverage
+	if cov.Connector == nil {
+		cov.Connector = o.cfg.defaultReviewConnector
+	}
+	if cov.Connector == nil {
+		return nil, fmt.Errorf("%w: explore %q Coverage requires Connector (or WithDefaultReviewConnector)", ErrInvalidConfig, exp.Name)
+	}
+	if strings.TrimSpace(cov.Criteria) == "" {
+		return nil, fmt.Errorf("%w: explore %q Coverage requires Criteria", ErrInvalidConfig, exp.Name)
+	}
+	if err := validateJSON("explore "+exp.Name+" coverage task_payload_schema", cov.TaskPayloadSchema); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidConfig, err)
+	}
+	covSchema, err := buildCoverageOutputSchema(cov.TaskPayloadSchema)
+	if err != nil {
+		return nil, err
+	}
+	if len(cov.StageContext) > 0 {
+		if err := validateJSON("explore "+exp.Name+" coverage stage_context", cov.StageContext); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidConfig, err)
+		}
+	}
+	cov.TaskPayloadSchema = bytes.Clone(cov.TaskPayloadSchema)
+	cov.StageContext = bytes.Clone(cov.StageContext)
+	exp.Coverage = cov
+
+	return &compiledExplore{
+		spec:           exp,
+		coverageSchema: covSchema,
+	}, nil
 }
 
 func (o *Ordo) validateFinalize(f Finalize) (Finalize, error) {
@@ -447,44 +404,26 @@ func (o *Ordo) validateFinalize(f Finalize) (Finalize, error) {
 			return Finalize{}, fmt.Errorf("%w: %v", ErrInvalidConfig, err)
 		}
 	}
-	if !f.Thinking.isValid() {
-		return Finalize{}, fmt.Errorf("%w: finalize %q has invalid thinking level %q", ErrInvalidConfig, f.Name, f.Thinking)
-	}
-	if f.Thinking == ThinkingDefault {
-		f.Thinking = o.cfg.reviewThinking
-	}
-	if f.CallTimeout < 0 {
-		return Finalize{}, fmt.Errorf("%w: finalize %q CallTimeout must be >= 0", ErrInvalidConfig, f.Name)
-	}
-	if f.CallTimeout == 0 {
-		f.CallTimeout = o.cfg.callTimeout
-	}
 	f.OutputSchema = bytes.Clone(f.OutputSchema)
 	f.StageContext = bytes.Clone(f.StageContext)
 	return f, nil
 }
 
 // Run executes all registered stages sequentially starting from input JSON.
-// It always returns the WorkflowRun management model (even on incomplete or error outcomes)
-// so AI execution logs remain complete and separate from business data persistence.
-func (o *Ordo) Run(ctx context.Context, input json.RawMessage) (WorkflowRun, error) {
+// It always returns the in-memory RunResult (stages and executions) so the application
+// can inspect or persist execution logs independently of business data persistence.
+func (o *Ordo) Run(ctx context.Context, input json.RawMessage) (RunResult, error) {
 	if err := ctx.Err(); err != nil {
-		return WorkflowRun{Status: StatusError, Error: err.Error()}, err
+		return RunResult{Status: StatusError, Error: err.Error()}, err
 	}
 	if len(o.stages) == 0 {
 		err := fmt.Errorf("%w: at least one stage must be registered before Run", ErrInvalidConfig)
-		return WorkflowRun{Status: StatusError, Error: err.Error()}, err
+		return RunResult{Status: StatusError, Error: err.Error()}, err
 	}
 	if err := validateJSON("workflow input", input); err != nil {
-		return WorkflowRun{Status: StatusError, Error: err.Error()}, err
+		return RunResult{Status: StatusError, Error: err.Error()}, err
 	}
-
-	runID := strings.TrimSpace(o.cfg.runID)
-	if runID == "" {
-		runID = generateRunID()
-	}
-
-	return o.executeRun(ctx, runID, input)
+	return o.executeRun(ctx, generateRunID(), input)
 }
 
 func generateRunID() string {

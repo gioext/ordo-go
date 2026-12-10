@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/gioext/ordo-go"
-	"github.com/gioext/ordo-go/connector"
 	"github.com/gioext/ordo-go/connector/cloudflare"
 )
 
@@ -89,7 +88,6 @@ func TestCloudflareBoundary_LanguageModels_StructuredJSONAndVision(t *testing.T)
 			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 			defer cancel()
 
-			// 1. Structured JSON extraction boundary
 			res, err := conn.Call(ctx, ordo.ModelRequest{
 				Role:         ordo.RoleWorker,
 				SystemPrompt: "Extract the person's full name (without honorifics) and explicitly stated age. Do not guess undisclosed age; return null.",
@@ -113,7 +111,6 @@ func TestCloudflareBoundary_LanguageModels_StructuredJSONAndVision(t *testing.T)
 				t.Fatalf("expected non-zero token usage, got %+v", res.Usage)
 			}
 
-			// 2. Multimodal vision boundary
 			visRes, err := conn.Call(ctx, ordo.ModelRequest{
 				Role:         ordo.RoleWorker,
 				SystemPrompt: "Identify the colors of the two supplied images in order using lowercase English color names.",
@@ -196,9 +193,9 @@ func TestCloudflareBoundary_ImageModels(t *testing.T) {
 
 	for _, modelName := range models {
 		t.Run(modelName, func(t *testing.T) {
-			conn, err := cf.Model(modelName, connector.WithAspectRatio(ordo.AspectRatio16x9))
+			gen, err := cf.ImageModel(modelName, cloudflare.WithAspectRatio(cloudflare.AspectRatio16x9))
 			if err != nil {
-				t.Fatalf("cf.Model(%s): %v", modelName, err)
+				t.Fatalf("cf.ImageModel(%s): %v", modelName, err)
 			}
 
 			for _, tc := range []struct {
@@ -212,19 +209,18 @@ func TestCloudflareBoundary_ImageModels(t *testing.T) {
 					ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 					defer cancel()
 
-					res, err := conn.Call(ctx, ordo.ModelRequest{
-						Role:         ordo.RoleWorker,
-						SystemPrompt: "Generate a clean wide landscape illustration of a white sailboat on a calm blue lake with distant hills. Simple bold flat shapes. No text.",
-						Images:       tc.refs,
-						AspectRatio:  ordo.AspectRatio16x9,
+					res, err := gen.Generate(ctx, cloudflare.ImageRequest{
+						Prompt:          "Generate a clean wide landscape illustration of a white sailboat on a calm blue lake with distant hills. Simple bold flat shapes. No text.",
+						ReferenceImages: tc.refs,
+						AspectRatio:     cloudflare.AspectRatio16x9,
 					})
 					if err != nil {
 						t.Fatalf("image generation failed: %v", err)
 					}
-					if len(res.Images) != 1 || res.Images[0].MIMEType != "image/png" {
-						t.Fatalf("expected 1 PNG image, got %d images", len(res.Images))
+					if res.Image.MIMEType != "image/png" || len(res.Image.Data) == 0 {
+						t.Fatalf("expected non-empty PNG image, got mime=%q len=%d", res.Image.MIMEType, len(res.Image.Data))
 					}
-					cfg, err := png.DecodeConfig(bytes.NewReader(res.Images[0].Data))
+					cfg, err := png.DecodeConfig(bytes.NewReader(res.Image.Data))
 					if err != nil {
 						t.Fatalf("decode generated PNG: %v", err)
 					}
@@ -237,31 +233,68 @@ func TestCloudflareBoundary_ImageModels(t *testing.T) {
 	}
 }
 
-func TestCloudflareBoundary_InvalidCredentialsAreFatal(t *testing.T) {
-	accountID := strings.TrimSpace(os.Getenv("CF_ACCOUNT_ID"))
-	if accountID == "" {
-		t.Fatalf("CF_ACCOUNT_ID must be set to run integration boundary tests")
-	}
-	badCF, err := cloudflare.New(accountID, "invalid-token-for-boundary-test")
-	if err != nil {
-		t.Fatalf("cloudflare.New: %v", err)
-	}
-	conn, err := badCF.Model("openai/gpt-6-luna")
-	if err != nil {
-		t.Fatalf("badCF.Model: %v", err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
+func TestCloudflareBoundary_FatalClassification(t *testing.T) {
+	cf := requireCloudflareClient(t)
 
-	_, err = conn.Call(ctx, ordo.ModelRequest{
-		Role:         ordo.RoleWorker,
-		SystemPrompt: "Reply with JSON.",
-		Input:        json.RawMessage(`{"ping":true}`),
+	t.Run("invalid_credentials", func(t *testing.T) {
+		accountID := strings.TrimSpace(os.Getenv("CF_ACCOUNT_ID"))
+		badCF, err := cloudflare.New(accountID, "invalid-token-for-boundary-test")
+		if err != nil {
+			t.Fatalf("cloudflare.New: %v", err)
+		}
+		conn, err := badCF.Model("openai/gpt-6-luna")
+		if err != nil {
+			t.Fatalf("badCF.Model: %v", err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+
+		_, err = conn.Call(ctx, ordo.ModelRequest{
+			Role:         ordo.RoleWorker,
+			SystemPrompt: "Reply with JSON.",
+			Input:        json.RawMessage(`{"ping":true}`),
+		})
+		if err == nil || !ordo.IsFatal(err) {
+			t.Fatalf("expected Fatal error for invalid token, got: %v", err)
+		}
 	})
-	if err == nil {
-		t.Fatalf("expected error with invalid token, got nil")
-	}
-	if !ordo.IsFatal(err) {
-		t.Fatalf("expected authentication failure to be classified as Fatal, got: %v", err)
-	}
+
+	t.Run("unknown_model", func(t *testing.T) {
+		conn, err := cf.Model("openai/nonexistent-model-ordo-boundary-test")
+		if err != nil {
+			t.Fatalf("cf.Model: %v", err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+
+		_, err = conn.Call(ctx, ordo.ModelRequest{
+			Role:         ordo.RoleWorker,
+			SystemPrompt: "Reply with JSON.",
+			Input:        json.RawMessage(`{"ping":true}`),
+		})
+		if err == nil || !ordo.IsFatal(err) {
+			t.Fatalf("expected Fatal error for unknown model, got: %v", err)
+		}
+	})
+
+	t.Run("invalid_schema", func(t *testing.T) {
+		conn, err := cf.Model("openai/gpt-6-luna")
+		if err != nil {
+			t.Fatalf("cf.Model: %v", err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+
+		// OpenAI strict json_schema rejects untyped properties and missing additionalProperties=false.
+		badSchema := json.RawMessage(`{"type":"object","properties":{"x":{"description":"missing type"}}}`)
+		_, err = conn.Call(ctx, ordo.ModelRequest{
+			Role:         ordo.RoleWorker,
+			SystemPrompt: "Reply with JSON.",
+			Input:        json.RawMessage(`{"ping":true}`),
+			OutputSchema: badSchema,
+		})
+		if err == nil || !ordo.IsFatal(err) {
+			t.Fatalf("expected Fatal error for invalid strict schema, got: %v", err)
+		}
+	})
 }

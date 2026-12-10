@@ -36,7 +36,7 @@ Core rules:
 - Return "sufficient": true with an empty "gaps" array if the current results already allow meeting the goal without misleading the user.
 - Request supplementary work ONLY for concrete fatal gaps whose absence would change the final recommendation/decision or violate an explicit requirement.
 - Never request extra tasks for quotas, completeness for its own sake, or "nice to have" coverage.
-- For every fatal gap, specify the exact "missing_axis", concrete "impact_or_requirement", and a targeted "task" (with a distinct key and payload). Never reissue an already explored scope under a different key.`
+- For every fatal gap, specify the exact "missing_axis", concrete "impact_or_requirement", and a targeted "task" (with a distinct key and payload matching the task payload schema). Never reissue an already explored scope under a different key.`
 
 	finalizeCoreRules = `You are a final-stage polisher in a structured AI pipeline.
 Core rules:
@@ -119,54 +119,6 @@ var (
     }
   }
 }`)
-
-	coverageSchema = json.RawMessage(`{
-  "type": "object",
-  "additionalProperties": false,
-  "required": ["sufficient", "reason", "gaps"],
-  "properties": {
-    "sufficient": {
-      "type": "boolean",
-      "description": "True when accumulated accepted items suffice without fatal omission."
-    },
-    "reason": {
-      "type": "string",
-      "description": "Basis for sufficiency or fatal gap."
-    },
-    "gaps": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["missing_axis", "impact_or_requirement", "task"],
-        "properties": {
-          "missing_axis": {
-            "type": "string",
-            "description": "Required decision axis that is fatally missing."
-          },
-          "impact_or_requirement": {
-            "type": "string",
-            "description": "How this omission misleads the decision or breaks an explicit requirement."
-          },
-          "task": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["key", "payload"],
-            "properties": {
-              "key": {
-                "type": "string",
-                "description": "Distinct task key."
-              },
-              "payload": {
-                "description": "Targeted JSON payload for supplementary collection."
-              }
-            }
-          }
-        }
-      }
-    }
-  }
-}`)
 )
 
 // buildSystemPrompt constructs a deterministic, byte-identical prefix for all parallel workers
@@ -231,60 +183,56 @@ type correctionPayload struct {
 	PreviousOutput      json.RawMessage `json:"previous_output,omitempty"`
 }
 
-type workerInputEnvelope struct {
-	TargetID   string             `json:"target_id"`
-	Payload    json.RawMessage    `json:"payload"`
-	Correction *correctionPayload `json:"correction,omitempty"`
-}
-
 func buildWorkerInput(targetID string, payload json.RawMessage, corr *correctionPayload) (json.RawMessage, error) {
-	return json.Marshal(workerInputEnvelope{
+	return json.Marshal(struct {
+		TargetID   string             `json:"target_id"`
+		Payload    json.RawMessage    `json:"payload"`
+		Correction *correctionPayload `json:"correction,omitempty"`
+	}{
 		TargetID:   targetID,
 		Payload:    payload,
 		Correction: corr,
 	})
 }
 
-type reviewInputEnvelope struct {
-	TargetID string          `json:"target_id"`
-	Input    json.RawMessage `json:"input"`
-	Output   json.RawMessage `json:"output"`
-}
-
-func buildReviewInput(targetID string, input, output json.RawMessage) (json.RawMessage, error) {
-	return json.Marshal(reviewInputEnvelope{
-		TargetID: targetID,
-		Input:    input,
-		Output:   output,
+func buildReviewInput(targetID string, input, output json.RawMessage, corr *correctionPayload) (json.RawMessage, error) {
+	return json.Marshal(struct {
+		TargetID   string             `json:"target_id"`
+		Input      json.RawMessage    `json:"input"`
+		Output     json.RawMessage    `json:"output"`
+		Correction *correctionPayload `json:"correction,omitempty"`
+	}{
+		TargetID:   targetID,
+		Input:      input,
+		Output:     output,
+		Correction: corr,
 	})
 }
 
-type coverageInputEnvelope struct {
-	Round        int      `json:"round"`
-	ExploredKeys []string `json:"explored_keys"`
-	Accepted     []Item   `json:"accepted"`
-}
-
-func buildCoverageInput(round int, exploredKeys []string, accepted []Item) (json.RawMessage, error) {
+func buildCoverageInput(round int, exploredKeys []string, accepted []Item, corr *correctionPayload) (json.RawMessage, error) {
 	if accepted == nil {
 		accepted = []Item{}
 	}
 	if exploredKeys == nil {
 		exploredKeys = []string{}
 	}
-	return json.Marshal(coverageInputEnvelope{
+	return json.Marshal(struct {
+		Round        int                `json:"round"`
+		ExploredKeys []string           `json:"explored_keys"`
+		Accepted     []Item             `json:"accepted"`
+		Correction   *correctionPayload `json:"correction,omitempty"`
+	}{
 		Round:        round,
 		ExploredKeys: exploredKeys,
 		Accepted:     accepted,
+		Correction:   corr,
 	})
 }
 
-type finalizeInputEnvelope struct {
-	Payload json.RawMessage `json:"payload"`
-}
-
 func buildFinalizeInput(payload json.RawMessage) (json.RawMessage, error) {
-	return json.Marshal(finalizeInputEnvelope{Payload: payload})
+	return json.Marshal(struct {
+		Payload json.RawMessage `json:"payload"`
+	}{Payload: payload})
 }
 
 func verdictOutputSchema(allowDecline bool) json.RawMessage {
@@ -294,8 +242,59 @@ func verdictOutputSchema(allowDecline bool) json.RawMessage {
 	return bytes.Clone(verdictSchemaAcceptRevise)
 }
 
-func coverageOutputSchema() json.RawMessage {
-	return bytes.Clone(coverageSchema)
+// buildCoverageOutputSchema embeds the required TaskPayloadSchema into gaps[].task.payload
+// so every provider's strict JSON Schema validator accepts it.
+func buildCoverageOutputSchema(taskPayloadSchema json.RawMessage) (json.RawMessage, error) {
+	var payloadSchema any
+	if err := json.Unmarshal(taskPayloadSchema, &payloadSchema); err != nil {
+		return nil, fmt.Errorf("%w: coverage task_payload_schema: %v", ErrInvalidConfig, err)
+	}
+	schema := map[string]any{
+		"type":                 "object",
+		"additionalProperties": false,
+		"required":             []string{"sufficient", "reason", "gaps"},
+		"properties": map[string]any{
+			"sufficient": map[string]any{
+				"type":        "boolean",
+				"description": "True when accumulated accepted items suffice without fatal omission.",
+			},
+			"reason": map[string]any{
+				"type":        "string",
+				"description": "Basis for sufficiency or fatal gap.",
+			},
+			"gaps": map[string]any{
+				"type": "array",
+				"items": map[string]any{
+					"type":                 "object",
+					"additionalProperties": false,
+					"required":             []string{"missing_axis", "impact_or_requirement", "task"},
+					"properties": map[string]any{
+						"missing_axis": map[string]any{
+							"type":        "string",
+							"description": "Required decision axis that is fatally missing.",
+						},
+						"impact_or_requirement": map[string]any{
+							"type":        "string",
+							"description": "How this omission misleads the decision or breaks an explicit requirement.",
+						},
+						"task": map[string]any{
+							"type":                 "object",
+							"additionalProperties": false,
+							"required":             []string{"key", "payload"},
+							"properties": map[string]any{
+								"key": map[string]any{
+									"type":        "string",
+									"description": "Distinct task key.",
+								},
+								"payload": payloadSchema,
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	return json.Marshal(schema)
 }
 
 func decodeVerdict(raw json.RawMessage, allowDecline bool) (Verdict, error) {

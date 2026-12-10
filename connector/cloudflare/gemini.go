@@ -1,4 +1,4 @@
-package protocol
+package cloudflare
 
 import (
 	"encoding/base64"
@@ -8,11 +8,9 @@ import (
 	"strings"
 
 	"github.com/gioext/ordo-go"
-	"github.com/gioext/ordo-go/connector"
 )
 
-// BuildGeminiRequest converts a provider-neutral ModelRequest into Google Gemini GenerateContent JSON.
-func BuildGeminiRequest(req ordo.ModelRequest, cfg connector.ModelConfig) (map[string]any, error) {
+func buildGeminiRequest(req ordo.ModelRequest, cfg modelConfig) (map[string]any, error) {
 	parts := make([]map[string]any, 0, 1+len(req.Images))
 	if len(req.Input) > 0 {
 		parts = append(parts, map[string]any{"text": string(req.Input)})
@@ -30,12 +28,11 @@ func BuildGeminiRequest(req ordo.ModelRequest, cfg connector.ModelConfig) (map[s
 		})
 	}
 
-	thinking := strings.ToUpper(string(resolveThinking(req.Thinking, cfg.Thinking)))
 	genCfg := map[string]any{
 		"thinkingConfig": map[string]any{
-			"thinkingLevel": thinking,
+			"thinkingLevel": strings.ToUpper(string(cfg.thinking)),
 		},
-		"maxOutputTokens":  cfg.MaxOutputTokens,
+		"maxOutputTokens":  cfg.maxOutputTokens,
 		"responseMimeType": "application/json",
 	}
 
@@ -54,7 +51,7 @@ func BuildGeminiRequest(req ordo.ModelRequest, cfg connector.ModelConfig) (map[s
 		"generationConfig":  genCfg,
 	}
 
-	if req.WebSearch || cfg.WebSearch {
+	if req.WebSearch || cfg.webSearch {
 		body["tools"] = []map[string]any{
 			{"google_search": map[string]any{}},
 			{"url_context": map[string]any{}},
@@ -68,8 +65,7 @@ func BuildGeminiRequest(req ordo.ModelRequest, cfg connector.ModelConfig) (map[s
 	return body, nil
 }
 
-// ParseGeminiResponse extracts structured JSON, grounding citations, and TokenUsage from a Gemini response.
-func ParseGeminiResponse(raw []byte, model string, requestID string, webSearch bool) (ordo.ModelResponse, error) {
+func parseGeminiResponse(raw []byte, model, requestID string, webSearch bool) (ordo.ModelResponse, error) {
 	var parsed struct {
 		Candidates []struct {
 			FinishReason string `json:"finishReason"`
@@ -140,9 +136,15 @@ func ParseGeminiResponse(raw []byte, model string, requestID string, webSearch b
 		}
 	}
 	text := sb.String()
-	outJSON, err := ParseJSONOutput(text)
+	usage := ordo.TokenUsage{
+		InputTokens:     parsed.UsageMetadata.PromptTokenCount,
+		OutputTokens:    parsed.UsageMetadata.CandidatesTokenCount,
+		ThoughtTokens:   parsed.UsageMetadata.ThoughtsTokenCount,
+		CacheReadTokens: parsed.UsageMetadata.CachedContentTokenCount,
+	}
+	outJSON, err := parseJSONOutput(text)
 	if err != nil {
-		return ordo.ModelResponse{}, err
+		return ordo.ModelResponse{RawText: text, ModelName: model, RequestID: requestID, Usage: usage}, err
 	}
 
 	urlSet := make(map[string]struct{})
@@ -170,11 +172,6 @@ func ParseGeminiResponse(raw []byte, model string, requestID string, webSearch b
 		Citations: citations,
 		ModelName: model,
 		RequestID: requestID,
-		Usage: ordo.TokenUsage{
-			InputTokens:     parsed.UsageMetadata.PromptTokenCount,
-			OutputTokens:    parsed.UsageMetadata.CandidatesTokenCount,
-			ThoughtTokens:   parsed.UsageMetadata.ThoughtsTokenCount,
-			CacheReadTokens: parsed.UsageMetadata.CachedContentTokenCount,
-		},
+		Usage:     usage,
 	}, nil
 }

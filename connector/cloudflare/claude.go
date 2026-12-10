@@ -1,4 +1,4 @@
-package protocol
+package cloudflare
 
 import (
 	"encoding/base64"
@@ -7,13 +7,10 @@ import (
 	"strings"
 
 	"github.com/gioext/ordo-go"
-	"github.com/gioext/ordo-go/connector"
 )
 
-// BuildClaudeRequest converts a provider-neutral ModelRequest into Anthropic Messages API JSON.
-// When includeModel is true (direct Anthropic API), "model" is placed at top level.
-func BuildClaudeRequest(model string, includeModel bool, req ordo.ModelRequest, cfg connector.ModelConfig) (map[string]any, error) {
-	if req.WebSearch || cfg.WebSearch {
+func buildClaudeRequest(req ordo.ModelRequest, cfg modelConfig) (map[string]any, error) {
+	if req.WebSearch || cfg.webSearch {
 		return nil, ordo.Fatal(fmt.Errorf("%w: web_search is not supported by claude connector", ordo.ErrInvalidConfig))
 	}
 
@@ -39,9 +36,8 @@ func BuildClaudeRequest(model string, includeModel bool, req ordo.ModelRequest, 
 		})
 	}
 
-	thinking := resolveThinking(req.Thinking, cfg.Thinking)
 	outputCfg := map[string]any{
-		"effort": string(thinking),
+		"effort": string(cfg.thinking),
 	}
 
 	if len(req.OutputSchema) > 0 {
@@ -51,12 +47,12 @@ func BuildClaudeRequest(model string, includeModel bool, req ordo.ModelRequest, 
 		}
 		outputCfg["format"] = map[string]any{
 			"type":   "json_schema",
-			"schema": ClaudeWireSchema(schemaDoc),
+			"schema": claudeWireSchema(schemaDoc),
 		}
 	}
 
 	var systemField any
-	if cfg.PromptCacheEnabled() {
+	if cfg.promptCacheEnabled() {
 		systemField = []map[string]any{
 			{
 				"type":          "text",
@@ -68,23 +64,16 @@ func BuildClaudeRequest(model string, includeModel bool, req ordo.ModelRequest, 
 		systemField = req.SystemPrompt
 	}
 
-	body := map[string]any{
+	return map[string]any{
 		"system":        systemField,
 		"messages":      []map[string]any{{"role": "user", "content": content}},
-		"max_tokens":    cfg.MaxOutputTokens,
+		"max_tokens":    cfg.maxOutputTokens,
 		"thinking":      map[string]any{"type": "adaptive"},
 		"output_config": outputCfg,
-	}
-	if includeModel {
-		body["model"] = model
-	}
-
-	return body, nil
+	}, nil
 }
 
-// ParseClaudeResponse extracts structured JSON and TokenUsage (including prompt cache tokens)
-// from an Anthropic Messages API response.
-func ParseClaudeResponse(raw []byte, model string, requestID string) (ordo.ModelResponse, error) {
+func parseClaudeResponse(raw []byte, model, requestID string) (ordo.ModelResponse, error) {
 	var parsed struct {
 		StopReason string `json:"stop_reason"`
 		Content    []struct {
@@ -113,9 +102,15 @@ func ParseClaudeResponse(raw []byte, model string, requestID string) (ordo.Model
 		}
 	}
 	text := sb.String()
-	outJSON, err := ParseJSONOutput(text)
+	usage := ordo.TokenUsage{
+		InputTokens:      parsed.Usage.InputTokens,
+		OutputTokens:     parsed.Usage.OutputTokens,
+		CacheReadTokens:  parsed.Usage.CacheReadInputTokens,
+		CacheWriteTokens: parsed.Usage.CacheCreationInputTokens,
+	}
+	outJSON, err := parseJSONOutput(text)
 	if err != nil {
-		return ordo.ModelResponse{}, err
+		return ordo.ModelResponse{RawText: text, ModelName: model, RequestID: requestID, Usage: usage}, err
 	}
 
 	return ordo.ModelResponse{
@@ -123,12 +118,7 @@ func ParseClaudeResponse(raw []byte, model string, requestID string) (ordo.Model
 		RawText:   text,
 		ModelName: model,
 		RequestID: requestID,
-		Usage: ordo.TokenUsage{
-			InputTokens:      parsed.Usage.InputTokens,
-			OutputTokens:     parsed.Usage.OutputTokens,
-			CacheReadTokens:  parsed.Usage.CacheReadInputTokens,
-			CacheWriteTokens: parsed.Usage.CacheCreationInputTokens,
-		},
+		Usage:     usage,
 	}, nil
 }
 
@@ -148,9 +138,7 @@ var claudeSupportedFormats = map[string]bool{
 	"email": true, "hostname": true, "uri": true, "ipv4": true, "ipv6": true, "uuid": true,
 }
 
-// ClaudeWireSchema strips JSON Schema numeric/string/array bound keywords unsupported by Claude's
-// structured output grammar and preserves them inside the field description so the model still honors them.
-func ClaudeWireSchema(src map[string]any) map[string]any {
+func claudeWireSchema(src map[string]any) map[string]any {
 	b, err := json.Marshal(src)
 	if err != nil {
 		return src
@@ -184,8 +172,7 @@ func rewriteClaudeNode(node map[string]any) {
 	if len(restrictions) > 0 {
 		desc, _ := node["description"].(string)
 		if rb, err := json.Marshal(restrictions); err == nil {
-			combined := strings.TrimSpace(desc + " Required constraints: " + string(rb))
-			node["description"] = combined
+			node["description"] = strings.TrimSpace(desc + " Required constraints: " + string(rb))
 		}
 	}
 

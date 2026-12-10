@@ -13,7 +13,7 @@ var (
 	ErrInvalidConfig = errors.New("ordo: invalid configuration")
 	// ErrInvalidJSON indicates a payload is not valid JSON.
 	ErrInvalidJSON = errors.New("ordo: invalid json")
-	// ErrInvalidItem indicates an invalid Item envelope (missing key or invalid payload JSON).
+	// ErrInvalidItem indicates an invalid Item envelope (missing/duplicate key or invalid payload JSON).
 	ErrInvalidItem = errors.New("ordo: invalid item envelope")
 	// ErrInvalidVerdict indicates a review verdict violated the fatal-violation contract.
 	ErrInvalidVerdict = errors.New("ordo: invalid verdict")
@@ -30,10 +30,10 @@ type fatalError struct {
 func (e *fatalError) Error() string { return e.err.Error() }
 func (e *fatalError) Unwrap() error { return e.err }
 
-// Fatal marks an error as an infrastructure-level failure (such as auth failure,
-// misconfiguration, or total API/DB outage) that must immediately abort the entire workflow.
-// Ordinary non-fatal errors returned for individual items are retried within the item budget
-// and skipped (excluded) on exhaustion without stopping the rest of the stage.
+// Fatal marks an error as an infrastructure or configuration failure (such as auth failure,
+// invalid model/schema, or total API/DB outage) that must immediately abort the entire workflow.
+// Ordinary non-fatal errors for individual items are retried within the item budget and
+// excluded on exhaustion without stopping the rest of the stage.
 func Fatal(err error) error {
 	if err == nil {
 		return nil
@@ -45,8 +45,7 @@ func Fatal(err error) error {
 	return &fatalError{err: err}
 }
 
-// IsFatal reports whether err (or any wrapped error in its chain) is marked as a fatal
-// infrastructure error via Fatal.
+// IsFatal reports whether err (or any wrapped error in its chain) is marked as a fatal error.
 func IsFatal(err error) bool {
 	if err == nil {
 		return false
@@ -73,7 +72,7 @@ func validateItem(label string, item Item) error {
 }
 
 // OutcomeStatus classifies the business outcome of a workflow or stage execution.
-// Infrastructure failures are returned as a non-nil error alongside StatusError.
+// Infrastructure or configuration failures return a non-nil error alongside StatusError.
 type OutcomeStatus string
 
 const (
@@ -92,15 +91,6 @@ const (
 	StageStep     StageKind = "step"
 	StageExplore  StageKind = "explore"
 	StageFinalize StageKind = "finalize"
-)
-
-// ItemStatus records the final disposition of one target item in a stage.
-type ItemStatus string
-
-const (
-	ItemAccepted ItemStatus = "accepted"
-	ItemDeclined ItemStatus = "declined"
-	ItemExcluded ItemStatus = "excluded"
 )
 
 // Item is the fixed outer envelope for every distributed target unit.
@@ -239,23 +229,12 @@ func validateCoverageVerdict(v CoverageVerdict) error {
 	return nil
 }
 
-// ExcludedRecord summarizes a target item that was skipped after exhausting its attempts.
-type ExcludedRecord struct {
-	Stage         string     `json:"stage"`
-	Key           string     `json:"key"`
-	Attempts      int        `json:"attempts"`
-	Reason        string     `json:"reason"`
-	LastViolation *Violation `json:"last_violation,omitempty"`
-	Error         string     `json:"error,omitempty"`
-}
-
 // StageResult passes the aggregate outcomes of a Step or Explore stage to SatisfiedFunc
 // so sufficiency is always judged on the whole-stage denominator.
 type StageResult struct {
-	Accepted []Item             `json:"accepted"`
-	Declined []ItemRecord       `json:"declined,omitempty"`
-	Excluded []ItemRecord       `json:"excluded,omitempty"`
-	Images   map[string][]Image `json:"-"`
+	Accepted     []Item   `json:"accepted"`
+	DeclinedKeys []string `json:"declined_keys,omitempty"`
+	ExcludedKeys []string `json:"excluded_keys,omitempty"`
 }
 
 // Role identifies the orchestrator role for a model invocation.
@@ -268,45 +247,8 @@ const (
 	RoleFinalize Role = "finalize"
 )
 
-// ThinkingLevel controls the reasoning intensity requested from a connector.
-type ThinkingLevel string
-
-const (
-	ThinkingDefault ThinkingLevel = ""
-	ThinkingLow     ThinkingLevel = "low"
-	ThinkingMedium  ThinkingLevel = "medium"
-	ThinkingHigh    ThinkingLevel = "high"
-)
-
-func (t ThinkingLevel) isValid() bool {
-	switch t {
-	case ThinkingDefault, ThinkingLow, ThinkingMedium, ThinkingHigh:
-		return true
-	default:
-		return false
-	}
-}
-
-// AspectRatio specifies the target aspect ratio for image generation connectors.
-type AspectRatio string
-
-const (
-	AspectRatioDefault AspectRatio = ""
-	AspectRatio16x9    AspectRatio = "16:9"
-	AspectRatio2x3     AspectRatio = "2:3"
-	AspectRatio1x1     AspectRatio = "1:1"
-)
-
-func (a AspectRatio) isValid() bool {
-	switch a {
-	case AspectRatioDefault, AspectRatio16x9, AspectRatio2x3, AspectRatio1x1:
-		return true
-	default:
-		return false
-	}
-}
-
-// Image holds raw image bytes and MIME type for multimodal inputs or generated images.
+// Image holds raw image bytes and MIME type for multimodal (vision) model inputs
+// or standalone image connectors.
 type Image struct {
 	MIMEType string `json:"mime_type"`
 	Data     []byte `json:"data"`
@@ -330,7 +272,7 @@ func (u *TokenUsage) Add(other TokenUsage) {
 	u.CacheWriteTokens += other.CacheWriteTokens
 }
 
-// ModelRequest is the provider-neutral request assembled by Ordo.
+// ModelRequest is the provider-neutral request assembled by Ordo for structured JSON LLM calls.
 type ModelRequest struct {
 	Role         Role            `json:"role"`
 	Stage        string          `json:"stage"`
@@ -340,15 +282,12 @@ type ModelRequest struct {
 	Input        json.RawMessage `json:"input"`
 	Images       []Image         `json:"-"`
 	OutputSchema json.RawMessage `json:"output_schema,omitempty"`
-	AspectRatio  AspectRatio     `json:"aspect_ratio,omitempty"`
-	Thinking     ThinkingLevel   `json:"thinking,omitempty"`
 	WebSearch    bool            `json:"web_search,omitempty"`
 }
 
 // ModelResponse is the provider-neutral response returned by a Connector.
 type ModelResponse struct {
 	Output    json.RawMessage `json:"output"`
-	Images    []Image         `json:"-"`
 	RawText   string          `json:"raw_text,omitempty"`
 	Citations []string        `json:"citations,omitempty"`
 	Usage     TokenUsage      `json:"usage,omitempty"`
@@ -357,7 +296,7 @@ type ModelResponse struct {
 	ElapsedMS int64           `json:"elapsed_ms,omitempty"`
 }
 
-// Connector is the base plugin interface abstracting LLM and image generation providers.
+// Connector is the base plugin interface abstracting LLM providers.
 type Connector interface {
 	Call(ctx context.Context, req ModelRequest) (ModelResponse, error)
 }
@@ -370,6 +309,10 @@ func (f ConnectorFunc) Call(ctx context.Context, req ModelRequest) (ModelRespons
 	return f(ctx, req)
 }
 
+// InputFunc selects or constructs the minimal input JSON for a stage from the shared RunView.
+// When omitted on a stage, Ordo uses run.LastOutput() automatically.
+type InputFunc func(ctx context.Context, run *RunView) (json.RawMessage, error)
+
 // ActionResult is returned by an ActionFunc.
 type ActionResult struct {
 	Output json.RawMessage
@@ -378,33 +321,22 @@ type ActionResult struct {
 	Reason string
 }
 
-// ActionFunc executes deterministic application logic (task decomposition, aggregation,
-// diff computation, or final business-data persistence).
-type ActionFunc func(ctx context.Context, input json.RawMessage) (ActionResult, error)
+// ActionFunc executes deterministic application logic (task splitting, aggregation,
+// image generation calls, diffing, or final business-data persistence) using the shared RunView.
+type ActionFunc func(ctx context.Context, run *RunView) (ActionResult, error)
 
 // ValidateFunc performs deterministic mechanical validation at the LLM output boundary.
-type ValidateFunc func(ctx context.Context, input json.RawMessage, output json.RawMessage, images []Image) (*Violation, error)
+type ValidateFunc func(ctx context.Context, input, output json.RawMessage) (*Violation, error)
 
 // SatisfiedFunc evaluates whether the aggregate accepted outputs of a Step or Explore stage
 // satisfy the stage's business goal (denominator principle).
 type SatisfiedFunc func(ctx context.Context, result StageResult) (satisfied bool, reason string, err error)
 
-// SelectInputFunc optionally transforms or extracts a minimal input payload for a stage
-// using the previous stage output and RunFromContext(ctx).
-type SelectInputFunc func(ctx context.Context, prev json.RawMessage) (json.RawMessage, error)
-
-// SelectImagesFunc optionally attaches reference images for a target item.
-type SelectImagesFunc func(ctx context.Context, key string, payload json.RawMessage) ([]Image, error)
-
 // RequireAll succeeds only when zero items were excluded (declined items are normal completions).
 func RequireAll() SatisfiedFunc {
 	return func(_ context.Context, res StageResult) (bool, string, error) {
-		if len(res.Excluded) > 0 {
-			keys := make([]string, len(res.Excluded))
-			for i, ex := range res.Excluded {
-				keys[i] = ex.Key
-			}
-			return false, fmt.Sprintf("excluded %d required item(s): %s", len(res.Excluded), strings.Join(keys, ", ")), nil
+		if len(res.ExcludedKeys) > 0 {
+			return false, fmt.Sprintf("excluded %d required item(s): %s", len(res.ExcludedKeys), strings.Join(res.ExcludedKeys, ", ")), nil
 		}
 		return true, "all items resolved without exclusion", nil
 	}

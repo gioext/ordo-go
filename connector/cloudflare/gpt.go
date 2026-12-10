@@ -1,4 +1,4 @@
-package protocol
+package cloudflare
 
 import (
 	"encoding/json"
@@ -7,12 +7,9 @@ import (
 	"strings"
 
 	"github.com/gioext/ordo-go"
-	"github.com/gioext/ordo-go/connector"
 )
 
-// BuildGPTRequest converts a provider-neutral ModelRequest into OpenAI Responses API JSON.
-// When includeModel is true (direct OpenAI API), the "model" field is placed at top level.
-func BuildGPTRequest(model string, includeModel bool, req ordo.ModelRequest, cfg connector.ModelConfig) (map[string]any, error) {
+func buildGPTRequest(req ordo.ModelRequest, cfg modelConfig) (map[string]any, error) {
 	content := make([]map[string]any, 0, 1+len(req.Images))
 	if len(req.Input) > 0 {
 		content = append(content, map[string]any{
@@ -27,15 +24,11 @@ func BuildGPTRequest(model string, includeModel bool, req ordo.ModelRequest, cfg
 		})
 	}
 
-	thinking := resolveThinking(req.Thinking, cfg.Thinking)
 	body := map[string]any{
 		"instructions":      req.SystemPrompt,
 		"input":             []map[string]any{{"role": "user", "content": content}},
-		"reasoning":         map[string]any{"effort": string(thinking)},
-		"max_output_tokens": cfg.MaxOutputTokens,
-	}
-	if includeModel {
-		body["model"] = model
+		"reasoning":         map[string]any{"effort": string(cfg.thinking)},
+		"max_output_tokens": cfg.maxOutputTokens,
 	}
 
 	if len(req.OutputSchema) > 0 {
@@ -53,7 +46,7 @@ func BuildGPTRequest(model string, includeModel bool, req ordo.ModelRequest, cfg
 		}
 	}
 
-	if req.WebSearch || cfg.WebSearch {
+	if req.WebSearch || cfg.webSearch {
 		body["tools"] = []map[string]any{{"type": "web_search"}}
 		body["tool_choice"] = "required"
 	}
@@ -61,16 +54,15 @@ func BuildGPTRequest(model string, includeModel bool, req ordo.ModelRequest, cfg
 	return body, nil
 }
 
-// ParseGPTResponse extracts structured JSON, citations, and TokenUsage from an OpenAI Responses API payload.
-func ParseGPTResponse(raw []byte, model string, requestID string, webSearch bool) (ordo.ModelResponse, error) {
+func parseGPTResponse(raw []byte, model, requestID string, webSearch bool) (ordo.ModelResponse, error) {
 	var parsed struct {
 		Status            string          `json:"status"`
 		IncompleteDetails json.RawMessage `json:"incomplete_details"`
 		Error             json.RawMessage `json:"error"`
 		Output            []struct {
-			Type    string `json:"type"`
-			Status  string `json:"status"`
-			Action  struct {
+			Type   string `json:"type"`
+			Status string `json:"status"`
+			Action struct {
 				Type string `json:"type"`
 			} `json:"action"`
 			Content []struct {
@@ -136,9 +128,15 @@ func ParseGPTResponse(raw []byte, model string, requestID string, webSearch bool
 	}
 
 	text := textBuilder.String()
-	outJSON, err := ParseJSONOutput(text)
+	usage := ordo.TokenUsage{
+		InputTokens:     parsed.Usage.InputTokens,
+		OutputTokens:    parsed.Usage.OutputTokens,
+		ThoughtTokens:   parsed.Usage.OutputTokensDetails.ReasoningTokens,
+		CacheReadTokens: parsed.Usage.InputTokensDetails.CachedTokens,
+	}
+	outJSON, err := parseJSONOutput(text)
 	if err != nil {
-		return ordo.ModelResponse{}, err
+		return ordo.ModelResponse{RawText: text, ModelName: model, RequestID: requestID, Usage: usage}, err
 	}
 
 	citations := make([]string, 0, len(urlSet))
@@ -153,11 +151,6 @@ func ParseGPTResponse(raw []byte, model string, requestID string, webSearch bool
 		Citations: citations,
 		ModelName: model,
 		RequestID: requestID,
-		Usage: ordo.TokenUsage{
-			InputTokens:     parsed.Usage.InputTokens,
-			OutputTokens:    parsed.Usage.OutputTokens,
-			ThoughtTokens:   parsed.Usage.OutputTokensDetails.ReasoningTokens,
-			CacheReadTokens: parsed.Usage.InputTokensDetails.CachedTokens,
-		},
+		Usage:     usage,
 	}, nil
 }
