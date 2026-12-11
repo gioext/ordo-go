@@ -13,7 +13,7 @@ Go で **AI システム（定義済み計画・固定工程型）** を構築�
 
 | 責務 | `ordo-go`（ライブラリ側） | アプリ側 |
 |---|---|---|
-| **進行・並列・ループ** | 上流確定・一方通行の実行、単一（`Input`）／並列キュー（`Tasks`）の明示制御、共有セマフォ（既定 16）、`OutputSchema` 自動機械検証、同一対象の最大 3 試行、Review 異常の独立リトライ、不採用（`decline`）即確定、最終調整は `MaxAttempts: 1`＋`Review: nil` の通常 `ModelStep` で表現 | 工程の順序・タスク投入（`Tasks`）・業務固有の値の検証（`Validate`）と完了条件（`Satisfied`）の宣言のみ |
+| **進行・並列・ループ** | 上流確定・一方通行の実行、単一（`Input`）／並列キュー（`Tasks`）の明示制御（空キュー時は LLM 未呼び出しで通過し終了判定は次工程へ委ねる）、共有セマフォ（既定 16）、`OutputSchema` 必須＆自動機械検証（`Item.OutputSchema` によるタスク別上書き対応）、同一対象の最大 3 試行、Review 異常の独立リトライ、不採用（`decline`）即確定、最終調整は `MaxAttempts: 1`＋`Review: nil` の通常 `ModelStep` で表現 | 工程の順序・タスク投入（`Tasks`）・業務固有の値／引用 URL（`ValidateInput.Citations`）検証（`Validate`）と完了条件（`Satisfied`）・0 件終了判定の宣言のみ |
 | **スキーマとプロンプト契約** | `ordo.OutputSchema[T]()`（Go `struct` から strict JSON Schema 自動生成）、`worker` / `review` 共通規約とキャッシュ向け固定プレフィックス、修正時の最小 `correction` 注入（過去履歴遮断）、`OutputSchema` / `Verdict` の自動機械検証 | Go `struct`（`json` / `desc` / `schema` タグ）、`Goal` / `Instruction` / `Criteria` / 値チェック（`Validate`）のみ指定 |
 | **共有データモデル兼ログ** | 1 実行全体の `RunResult`（`Stages []StageLog` → `Executions []ExecutionLog` の 2 階層）をメモリ上で管理し、`*RunView` / `RunFromContext(ctx)` で各工程へ共有。最後に `wf.Run` の戻り値として返す。**LLM には必要最小限の JSON だけを渡す** | 必要な上流確定結果だけ `*RunView` から取り出す。戻ってきた `RunResult` の保存有無・保存先、および業務データの永続化を担う |
 | **異常分離と分母の原則** | 個別対象の異常（タイムアウト・429/5xx・入力起因エラー・応答形式異常）は上限超過で除外スキップして続行。認証・モデル不在・スキーマ違反（401/403/404・設定起因 400）や `ordo.Fatal(err)`・親 `ctx.Err()` は即時停止。成立判定は工程全体の採用総和（分母の原則）で行う | 独自コネクタ等で基盤障害のみ `ordo.Fatal(err)` でラップ。業務的な成立条件を `Satisfied` で定義 |
@@ -128,6 +128,8 @@ func main() {
 - `desc:"..."`：JSON Schema の `description`（日本語の読点・カンマをそのまま記述可能）
 - `schema:"..."`：機械検証制約（`minLength`, `maxLength`, `pattern`, `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf`, `minItems`, `maxItems`, `uniqueItems`, `enum=a|b`, `const=...`, `format=...`）
 - ポインタ型 `*T` は自動で nullable（`["<T>", "null"]` または `anyOf`）、`struct` は自動で `additionalProperties: false` ＋全フィールド `required`
+- `OutputSchema` は全タスクで必須です（通常は `ModelStep.OutputSchema` で指定し、タスクごとにスキーマが異なる動的工程のみ `Item.OutputSchema` で上書きできます）。
+- `WebSearch: true` 時の出典 URL 一覧は `ValidateInput.Citations` および `Review` 入力へ自動提供されます。
 
 ## 組み込み Cloudflare コネクタ
 

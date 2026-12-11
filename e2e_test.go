@@ -279,3 +279,137 @@ func TestWorkflowE2E_DegradationAndIncompleteGuardsPersist(t *testing.T) {
 		}
 	})
 }
+
+// TestWorkflowE2E_CitationsEmptyQueueAndDynamicItemSchema verifies:
+// 1. WebSearch Citations are passed into ValidateInput and Review envelope
+// 2. A parallel ModelStep with an empty Tasks queue completes with StatusEmpty and proceeds to downstream stages
+// 3. Per-Item OutputSchema allows different schemas per queued task in one parallel ModelStep
+func TestWorkflowE2E_CitationsEmptyQueueAndDynamicItemSchema(t *testing.T) {
+	workerModel, reviewModel := requireCloudflareModels(t)
+
+	type siteInfo struct {
+		OfficialDomain string `json:"official_domain" desc:"Official website domain" schema:"minLength=1"`
+	}
+	type priceAspect struct {
+		PriceJPY int `json:"price_jpy" desc:"Exact integer JPY price" schema:"minimum=1"`
+	}
+	type washableAspect struct {
+		Washable bool `json:"washable" desc:"Whether the main body is washable"`
+	}
+
+	wf, err := ordo.New(
+		ordo.WithParallelism(2),
+		ordo.WithCallTimeout(4*time.Minute),
+		ordo.WithDefaultConnector(workerModel),
+		ordo.WithDefaultReviewConnector(reviewModel),
+	)
+	if err != nil {
+		t.Fatalf("ordo.New: %v", err)
+	}
+
+	var sawGoDevCitation bool
+
+	// 1. WebSearch + Citations verification in Validate and Review
+	if err := wf.AddModel(ordo.ModelStep{
+		Name:         "web-verify",
+		Goal:         "Verify the official website domain of the Go programming language using web search.",
+		Instruction:  "Use web search and return the official domain of the Go programming language.",
+		OutputSchema: ordo.MustOutputSchema[siteInfo](),
+		WebSearch:    true,
+		Validate: func(_ context.Context, in ordo.ValidateInput) (*ordo.Violation, error) {
+			var info siteInfo
+			if err := json.Unmarshal(in.Output, &info); err != nil {
+				return &ordo.Violation{Kind: ordo.ViolationMechanical, Location: "output", ImpactOrRequirement: "valid JSON required"}, nil
+			}
+			for _, u := range in.Citations {
+				if strings.Contains(strings.ToLower(u), "go.dev") {
+					sawGoDevCitation = true
+					break
+				}
+			}
+			if !sawGoDevCitation {
+				return &ordo.Violation{
+					Kind:                ordo.ViolationMechanical,
+					Location:            "citations",
+					ImpactOrRequirement: "must cite an official go.dev URL from web search results",
+				}, nil
+			}
+			return nil, nil
+		},
+		Review: &ordo.Review{
+			Criteria: "official_domain must match the cited official Go website.",
+		},
+	}); err != nil {
+		t.Fatalf("AddModel web-verify: %v", err)
+	}
+
+	// 2. Empty Tasks queue must skip model calls and still allow downstream stages to run
+	if err := wf.AddModel(ordo.ModelStep{
+		Name:         "optional-fixups",
+		Goal:         "No-op stage when zero fixups are queued.",
+		Instruction:  "Fix assigned items.",
+		OutputSchema: ordo.MustOutputSchema[siteInfo](),
+		Tasks: func(_ context.Context, _ *ordo.RunView) ([]ordo.Item, error) {
+			return []ordo.Item{}, nil
+		},
+	}); err != nil {
+		t.Fatalf("AddModel optional-fixups: %v", err)
+	}
+
+	// 3. Per-Item dynamic OutputSchema in one parallel ModelStep
+	if err := wf.AddModel(ordo.ModelStep{
+		Name:        "dynamic-aspects",
+		Goal:        "Extract only the requested attribute matching this task's schema from the memo.",
+		Instruction: "Extract the exact attribute requested by the output schema strictly from the memo.",
+		Tasks: func(_ context.Context, _ *ordo.RunView) ([]ordo.Item, error) {
+			memo := json.RawMessage(`{"memo":"商品名: エアフィット枕。価格: 12800円。本体丸洗い可能。"}`)
+			return []ordo.Item{
+				{Key: "price", Payload: memo, OutputSchema: ordo.MustOutputSchema[priceAspect]()},
+				{Key: "washable", Payload: memo, OutputSchema: ordo.MustOutputSchema[washableAspect]()},
+			}, nil
+		},
+		Satisfied: ordo.RequireAll(),
+	}); err != nil {
+		t.Fatalf("AddModel dynamic-aspects: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
+	defer cancel()
+
+	res, err := wf.Run(ctx, json.RawMessage(`{"query":"Go programming language official website"}`))
+	if err != nil {
+		t.Fatalf("wf.Run: %v", err)
+	}
+	if res.Status != ordo.StatusCompleted || res.Degraded {
+		t.Fatalf("expected StatusCompleted, got status=%s degraded=%v reason=%q", res.Status, res.Degraded, res.Reason)
+	}
+	if !sawGoDevCitation {
+		t.Fatalf("expected ValidateInput.Citations to contain a go.dev URL")
+	}
+	if len(res.Stages) != 3 {
+		t.Fatalf("expected all 3 stages to execute, got %d", len(res.Stages))
+	}
+	if res.Stages[1].Status != ordo.StatusEmpty || len(res.Stages[1].Executions) != 0 {
+		t.Fatalf("expected optional-fixups to be StatusEmpty with 0 executions, got status=%s execs=%d", res.Stages[1].Status, len(res.Stages[1].Executions))
+	}
+	if len(res.Stages[2].AcceptedKeys) != 2 {
+		t.Fatalf("expected 2 accepted dynamic aspect tasks, got %v", res.Stages[2].AcceptedKeys)
+	}
+
+	var items []ordo.Item
+	if err := json.Unmarshal(res.Stages[2].Output, &items); err != nil {
+		t.Fatalf("decode dynamic-aspects output: %v", err)
+	}
+	byKey := make(map[string]json.RawMessage, len(items))
+	for _, it := range items {
+		byKey[it.Key] = it.Payload
+	}
+	var price priceAspect
+	if err := json.Unmarshal(byKey["price"], &price); err != nil || price.PriceJPY != 12800 {
+		t.Fatalf("unexpected price aspect: %s (err=%v)", byKey["price"], err)
+	}
+	var wash washableAspect
+	if err := json.Unmarshal(byKey["washable"], &wash); err != nil || !wash.Washable {
+		t.Fatalf("unexpected washable aspect: %s (err=%v)", byKey["washable"], err)
+	}
+}

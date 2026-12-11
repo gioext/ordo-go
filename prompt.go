@@ -174,16 +174,18 @@ func buildWorkerInput(targetID string, payload json.RawMessage, corr *correction
 	})
 }
 
-func buildReviewInput(targetID string, input, output json.RawMessage, corr *correctionPayload) (json.RawMessage, error) {
+func buildReviewInput(targetID string, input, output json.RawMessage, citations []string, corr *correctionPayload) (json.RawMessage, error) {
 	return json.Marshal(struct {
 		TargetID   string             `json:"target_id"`
 		Input      json.RawMessage    `json:"input"`
 		Output     json.RawMessage    `json:"output"`
+		Citations  []string           `json:"citations,omitempty"`
 		Correction *correctionPayload `json:"correction,omitempty"`
 	}{
 		TargetID:   targetID,
 		Input:      input,
 		Output:     output,
+		Citations:  citations,
 		Correction: corr,
 	})
 }

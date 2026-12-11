@@ -224,8 +224,8 @@ func (o *Ordo) validateModelStep(s ModelStep) (ModelStep, error) {
 		}
 		s.outputValidator = validator
 	}
-	if s.outputValidator == nil && s.Validate == nil && s.Review == nil {
-		return ModelStep{}, fmt.Errorf("%w: model step %q requires OutputSchema, Validate, and/or Review", ErrInvalidConfig, s.Name)
+	if s.outputValidator == nil && s.Tasks == nil {
+		return ModelStep{}, fmt.Errorf("%w: single model step %q requires OutputSchema", ErrInvalidConfig, s.Name)
 	}
 	if len(s.StageContext) > 0 {
 		if err := validateJSON("model step "+s.Name+" stage_context", s.StageContext); err != nil {

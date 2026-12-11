@@ -156,7 +156,7 @@ func (o *Ordo) executeRun(ctx context.Context, runID string, input json.RawMessa
 				return tracker.finish(StatusError, view.LastOutput(), fmt.Sprintf("model step %q failed", st.name), err.Error()), err
 			}
 			lastReason = log.Reason
-			if log.Status == StatusEmpty || log.Status == StatusIncomplete {
+			if log.Status == StatusIncomplete {
 				return tracker.finish(log.Status, log.Output, log.Reason, ""), nil
 			}
 		}
@@ -246,6 +246,33 @@ func executeModelStep(ctx context.Context, rc *runContext, s *ModelStep, view *R
 		items = []Item{{Key: s.Name, Payload: bytes.Clone(stageInput)}}
 	}
 
+	itemSchemas := make([]json.RawMessage, len(items))
+	itemValidators := make([]*compiledSchema, len(items))
+	for i, it := range items {
+		if len(it.OutputSchema) > 0 {
+			v, err := compileSchema(fmt.Sprintf("model step %s item %q output_schema", s.Name, it.Key), it.OutputSchema)
+			if err != nil {
+				now := time.Now().UTC()
+				log.FinishedAt = &now
+				log.Status = StatusError
+				log.Error = err.Error()
+				return log, nil, err
+			}
+			itemSchemas[i] = bytes.Clone(it.OutputSchema)
+			itemValidators[i] = v
+		} else if s.outputValidator != nil {
+			itemSchemas[i] = bytes.Clone(s.OutputSchema)
+			itemValidators[i] = s.outputValidator
+		} else {
+			err := fmt.Errorf("%w: model step %q item %q requires OutputSchema (on ModelStep or Item)", ErrInvalidConfig, s.Name, it.Key)
+			now := time.Now().UTC()
+			log.FinishedAt = &now
+			log.Status = StatusError
+			log.Error = err.Error()
+			return log, nil, err
+		}
+	}
+
 	workerSysPrompt := buildSystemPrompt(RoleWorker, s.Goal, s.Instruction, rc.sharedCtx, s.StageContext, false)
 	var reviewSysPrompt string
 	var reviewSchema json.RawMessage
@@ -256,7 +283,7 @@ func executeModelStep(ctx context.Context, rc *runContext, s *ModelStep, view *R
 
 	outcomes := make([]itemOutcome, len(items))
 	fatalErr := rc.pool.Run(ctx, len(items), func(workerCtx context.Context, idx int) error {
-		out, err := runModelItem(workerCtx, rc, s, items[idx], workerSysPrompt, reviewSysPrompt, reviewSchema)
+		out, err := runModelItem(workerCtx, rc, s, items[idx], itemSchemas[idx], itemValidators[idx], workerSysPrompt, reviewSysPrompt, reviewSchema)
 		outcomes[idx] = out
 		return err
 	})
@@ -352,6 +379,8 @@ func runModelItem(
 	rc *runContext,
 	s *ModelStep,
 	item Item,
+	outputSchema json.RawMessage,
+	outputValidator *compiledSchema,
 	workerSysPrompt, reviewSysPrompt string,
 	reviewSchema json.RawMessage,
 ) (itemOutcome, error) {
@@ -384,7 +413,7 @@ func runModelItem(
 			Attempt:      attempt,
 			SystemPrompt: workerSysPrompt,
 			Input:        workerInput,
-			OutputSchema: bytes.Clone(s.OutputSchema),
+			OutputSchema: bytes.Clone(outputSchema),
 			WebSearch:    s.WebSearch,
 		})
 		cancel()
@@ -427,8 +456,8 @@ func runModelItem(
 			continue
 		}
 
-		if s.outputValidator != nil {
-			if viol := s.outputValidator.Validate(resp.Output); viol != nil {
+		if outputValidator != nil {
+			if viol := outputValidator.Validate(resp.Output); viol != nil {
 				execLog.Violation = cloneViolation(viol)
 				out.executions = append(out.executions, execLog)
 				corr = &correctionPayload{
@@ -443,7 +472,11 @@ func runModelItem(
 		}
 
 		if s.Validate != nil {
-			viol, vErr := s.Validate(ctx, bytes.Clone(item.Payload), bytes.Clone(resp.Output))
+			viol, vErr := s.Validate(ctx, ValidateInput{
+				Input:     bytes.Clone(item.Payload),
+				Output:    bytes.Clone(resp.Output),
+				Citations: append([]string(nil), resp.Citations...),
+			})
 			if vErr != nil {
 				execLog.Error = vErr.Error()
 				out.executions = append(out.executions, execLog)
@@ -476,7 +509,7 @@ func runModelItem(
 			return out, nil
 		}
 
-		verdict, revLogs, revUsage, revErr := runReview(ctx, rc, s, item, resp.Output, reviewSysPrompt, reviewSchema)
+		verdict, revLogs, revUsage, revErr := runReview(ctx, rc, s, item, resp.Output, resp.Citations, reviewSysPrompt, reviewSchema)
 		out.executions = append(out.executions, revLogs...)
 		out.usage.Add(revUsage)
 		if revErr != nil {
@@ -519,6 +552,7 @@ func runReview(
 	s *ModelStep,
 	item Item,
 	workerOutput json.RawMessage,
+	citations []string,
 	reviewSysPrompt string,
 	reviewSchema json.RawMessage,
 ) (Verdict, []ExecutionLog, TokenUsage, error) {
@@ -534,7 +568,7 @@ func runReview(
 			return Verdict{}, logs, totalUsage, err
 		}
 
-		revInput, err := buildReviewInput(item.Key, item.Payload, workerOutput, corr)
+		revInput, err := buildReviewInput(item.Key, item.Payload, workerOutput, citations, corr)
 		if err != nil {
 			return Verdict{}, logs, totalUsage, Fatal(fmt.Errorf("stage %q item %q build review input: %w", s.Name, item.Key, err))
 		}

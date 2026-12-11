@@ -75,7 +75,11 @@ func validateItems(items []Item) ([]Item, error) {
 			return nil, fmt.Errorf("%w: duplicate item key %q", ErrInvalidItem, key)
 		}
 		seen[key] = struct{}{}
-		normalized[i] = Item{Key: key, Payload: it.Payload}
+		normalized[i] = Item{
+			Key:          key,
+			Payload:      it.Payload,
+			OutputSchema: it.OutputSchema,
+		}
 	}
 	return normalized, nil
 }
@@ -100,10 +104,12 @@ const (
 	StageModel StageKind = "model"
 )
 
-// Item is one task unit queued for parallel execution in a Step.
+// Item is one task unit queued for parallel execution in a ModelStep.
+// OutputSchema may optionally override ModelStep.OutputSchema for per-task dynamic schemas.
 type Item struct {
-	Key     string          `json:"key"`
-	Payload json.RawMessage `json:"payload"`
+	Key          string          `json:"key"`
+	Payload      json.RawMessage `json:"payload"`
+	OutputSchema json.RawMessage `json:"-"`
 }
 
 // ViolationKind enumerates the three fatal-violation criteria plus mechanical checks.
@@ -292,9 +298,17 @@ type FuncResult struct {
 // diffing, or final business-data persistence) using the shared RunView.
 type RunFunc func(ctx context.Context, run *RunView) (FuncResult, error)
 
-// ValidateFunc performs deterministic value validation at the LLM output boundary
-// (schema structure and types are already verified automatically when OutputSchema is set).
-type ValidateFunc func(ctx context.Context, input, output json.RawMessage) (*Violation, error)
+// ValidateInput provides the target input, model output JSON, and web search citation URLs
+// to a deterministic ValidateFunc.
+type ValidateInput struct {
+	Input     json.RawMessage
+	Output    json.RawMessage
+	Citations []string
+}
+
+// ValidateFunc performs deterministic value and citation validation at the LLM output boundary
+// (schema structure and types are already verified automatically against OutputSchema).
+type ValidateFunc func(ctx context.Context, in ValidateInput) (*Violation, error)
 
 // SatisfiedFunc evaluates whether the aggregate accepted outputs of a ModelStep
 // satisfy the stage's business goal (denominator principle).
