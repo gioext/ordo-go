@@ -10,6 +10,9 @@ import (
 )
 
 func buildGPTRequest(req ordo.ModelRequest, cfg modelConfig) (map[string]any, error) {
+	if err := validateImages(req.Images); err != nil {
+		return nil, err
+	}
 	content := make([]map[string]any, 0, 1+len(req.Images))
 	if len(req.Input) > 0 {
 		content = append(content, map[string]any{
@@ -134,11 +137,6 @@ func parseGPTResponse(raw []byte, model, requestID string, webSearch bool) (ordo
 		ThoughtTokens:   parsed.Usage.OutputTokensDetails.ReasoningTokens,
 		CacheReadTokens: parsed.Usage.InputTokensDetails.CachedTokens,
 	}
-	outJSON, err := parseJSONOutput(text)
-	if err != nil {
-		return ordo.ModelResponse{RawText: text, ModelName: model, RequestID: requestID, Usage: usage}, err
-	}
-
 	citations := make([]string, 0, len(urlSet))
 	for u := range urlSet {
 		citations = append(citations, u)
@@ -146,7 +144,7 @@ func parseGPTResponse(raw []byte, model, requestID string, webSearch bool) (ordo
 	sort.Strings(citations)
 
 	return ordo.ModelResponse{
-		Output:    outJSON,
+		Output:    json.RawMessage(strings.TrimSpace(text)),
 		RawText:   text,
 		Citations: citations,
 		ModelName: model,

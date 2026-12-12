@@ -13,6 +13,9 @@ func buildClaudeRequest(req ordo.ModelRequest, cfg modelConfig) (map[string]any,
 	if req.WebSearch || cfg.webSearch {
 		return nil, ordo.Fatal(fmt.Errorf("%w: web_search is not supported by claude connector", ordo.ErrInvalidConfig))
 	}
+	if err := validateImages(req.Images); err != nil {
+		return nil, err
+	}
 
 	content := make([]map[string]any, 0, 1+len(req.Images))
 	if len(req.Input) > 0 {
@@ -22,15 +25,11 @@ func buildClaudeRequest(req ordo.ModelRequest, cfg modelConfig) (map[string]any,
 		})
 	}
 	for _, img := range req.Images {
-		mime := strings.TrimSpace(img.MIMEType)
-		if mime == "" {
-			mime = "image/png"
-		}
 		content = append(content, map[string]any{
 			"type": "image",
 			"source": map[string]any{
 				"type":       "base64",
-				"media_type": mime,
+				"media_type": strings.TrimSpace(img.MIMEType),
 				"data":       base64.StdEncoding.EncodeToString(img.Data),
 			},
 		})
@@ -108,13 +107,8 @@ func parseClaudeResponse(raw []byte, model, requestID string) (ordo.ModelRespons
 		CacheReadTokens:  parsed.Usage.CacheReadInputTokens,
 		CacheWriteTokens: parsed.Usage.CacheCreationInputTokens,
 	}
-	outJSON, err := parseJSONOutput(text)
-	if err != nil {
-		return ordo.ModelResponse{RawText: text, ModelName: model, RequestID: requestID, Usage: usage}, err
-	}
-
 	return ordo.ModelResponse{
-		Output:    outJSON,
+		Output:    json.RawMessage(strings.TrimSpace(text)),
 		RawText:   text,
 		ModelName: model,
 		RequestID: requestID,

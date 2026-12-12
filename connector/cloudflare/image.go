@@ -164,6 +164,9 @@ func (g *ImageGenerator) Generate(ctx context.Context, req ImageRequest) (ImageR
 	if !req.AspectRatio.isValid() {
 		return ImageResponse{}, ordo.Fatal(fmt.Errorf("%w: invalid aspect ratio %q", ordo.ErrInvalidConfig, req.AspectRatio))
 	}
+	if err := validateImages(req.ReferenceImages); err != nil {
+		return ImageResponse{}, err
+	}
 	ratio := req.AspectRatio
 	if ratio == AspectRatioDefault {
 		ratio = g.cfg.aspectRatio

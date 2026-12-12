@@ -11,18 +11,17 @@ import (
 )
 
 func buildGeminiRequest(req ordo.ModelRequest, cfg modelConfig) (map[string]any, error) {
+	if err := validateImages(req.Images); err != nil {
+		return nil, err
+	}
 	parts := make([]map[string]any, 0, 1+len(req.Images))
 	if len(req.Input) > 0 {
 		parts = append(parts, map[string]any{"text": string(req.Input)})
 	}
 	for _, img := range req.Images {
-		mime := strings.TrimSpace(img.MIMEType)
-		if mime == "" {
-			mime = "image/png"
-		}
 		parts = append(parts, map[string]any{
 			"inlineData": map[string]any{
-				"mimeType": mime,
+				"mimeType": strings.TrimSpace(img.MIMEType),
 				"data":     base64.StdEncoding.EncodeToString(img.Data),
 			},
 		})
@@ -142,11 +141,6 @@ func parseGeminiResponse(raw []byte, model, requestID string, webSearch bool) (o
 		ThoughtTokens:   parsed.UsageMetadata.ThoughtsTokenCount,
 		CacheReadTokens: parsed.UsageMetadata.CachedContentTokenCount,
 	}
-	outJSON, err := parseJSONOutput(text)
-	if err != nil {
-		return ordo.ModelResponse{RawText: text, ModelName: model, RequestID: requestID, Usage: usage}, err
-	}
-
 	urlSet := make(map[string]struct{})
 	for _, ch := range cand.GroundingMetadata.GroundingChunks {
 		if u := strings.TrimSpace(ch.Web.URI); u != "" {
@@ -167,7 +161,7 @@ func parseGeminiResponse(raw []byte, model, requestID string, webSearch bool) (o
 	sort.Strings(citations)
 
 	return ordo.ModelResponse{
-		Output:    outJSON,
+		Output:    json.RawMessage(strings.TrimSpace(text)),
 		RawText:   text,
 		Citations: citations,
 		ModelName: model,

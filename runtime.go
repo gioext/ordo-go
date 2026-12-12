@@ -129,8 +129,25 @@ func (o *Ordo) executeRun(ctx context.Context, runID string, input json.RawMessa
 			}
 
 			status := StatusCompleted
-			if res.Done && res.Status != "" {
-				status = res.Status
+			if res.Done {
+				if res.Status != "" {
+					switch res.Status {
+					case StatusCompleted, StatusEmpty, StatusIncomplete:
+						status = res.Status
+					default:
+						err := Fatal(fmt.Errorf("%w: func stage %q returned invalid done status %q", ErrInvalidConfig, st.name, res.Status))
+						log.Status = StatusError
+						log.Error = err.Error()
+						tracker.recordStage(log, nil)
+						return tracker.finish(StatusError, view.LastOutput(), fmt.Sprintf("func stage %q returned invalid status", st.name), err.Error()), err
+					}
+				}
+			} else if res.Status != "" && res.Status != StatusCompleted {
+				err := Fatal(fmt.Errorf("%w: func stage %q returned non-completed status %q without Done=true", ErrInvalidConfig, st.name, res.Status))
+				log.Status = StatusError
+				log.Error = err.Error()
+				tracker.recordStage(log, nil)
+				return tracker.finish(StatusError, view.LastOutput(), fmt.Sprintf("func stage %q returned invalid status", st.name), err.Error()), err
 			}
 			reason := strings.TrimSpace(res.Reason)
 			if reason == "" {
@@ -143,10 +160,7 @@ func (o *Ordo) executeRun(ctx context.Context, runID string, input json.RawMessa
 			lastReason = reason
 
 			if res.Done {
-				if status == StatusIncomplete || status == StatusEmpty {
-					return tracker.finish(status, out, reason, ""), nil
-				}
-				return tracker.finish(StatusCompleted, out, reason, ""), nil
+				return tracker.finish(status, out, reason, ""), nil
 			}
 
 		case StageModel:
@@ -166,11 +180,16 @@ func (o *Ordo) executeRun(ctx context.Context, runID string, input json.RawMessa
 }
 
 type itemOutcome struct {
-	key        string
-	status     string // "accepted", "declined", "excluded"
-	output     json.RawMessage
-	executions []ExecutionLog
-	usage      TokenUsage
+	key               string
+	status            string // "accepted", "declined", "excluded"
+	output            json.RawMessage
+	executions        []ExecutionLog
+	usage             TokenUsage
+	providerResponses int
+	lastCallErr       error
+	reviewAttempts    int
+	reviewResponses   int
+	lastReviewCallErr error
 }
 
 func executeModelStep(ctx context.Context, rc *runContext, s *ModelStep, view *RunView) (StageLog, []Item, error) {
@@ -289,14 +308,28 @@ func executeModelStep(ctx context.Context, rc *runContext, s *ModelStep, view *R
 	})
 
 	var (
-		accepted     = make([]Item, 0, len(outcomes))
-		acceptedKeys []string
-		declinedKeys []string
-		excludedKeys []string
+		accepted          = make([]Item, 0, len(outcomes))
+		acceptedKeys      []string
+		declinedKeys      []string
+		excludedKeys      []string
+		providerResponses int
+		lastCallErr       error
+		reviewAttempts    int
+		reviewResponses   int
+		lastReviewCallErr error
 	)
 	for _, out := range outcomes {
 		log.Executions = append(log.Executions, out.executions...)
 		log.Usage.Add(out.usage)
+		providerResponses += out.providerResponses
+		if out.lastCallErr != nil {
+			lastCallErr = out.lastCallErr
+		}
+		reviewAttempts += out.reviewAttempts
+		reviewResponses += out.reviewResponses
+		if out.lastReviewCallErr != nil {
+			lastReviewCallErr = out.lastReviewCallErr
+		}
 		switch out.status {
 		case "accepted":
 			accepted = append(accepted, Item{Key: out.key, Payload: bytes.Clone(out.output)})
@@ -317,6 +350,23 @@ func executeModelStep(ctx context.Context, rc *runContext, s *ModelStep, view *R
 		log.Status = StatusError
 		log.Error = fatalErr.Error()
 		return log, nil, fatalErr
+	}
+
+	if len(items) > 0 && providerResponses == 0 && lastCallErr != nil {
+		err := Fatal(fmt.Errorf("model step %q: LLM provider unavailable across all %d item(s): %w", s.Name, len(items), lastCallErr))
+		now := time.Now().UTC()
+		log.FinishedAt = &now
+		log.Status = StatusError
+		log.Error = err.Error()
+		return log, nil, err
+	}
+	if s.Review != nil && reviewAttempts > 0 && reviewResponses == 0 && lastReviewCallErr != nil {
+		err := Fatal(fmt.Errorf("model step %q: review LLM provider unavailable across all %d review attempt(s): %w", s.Name, reviewAttempts, lastReviewCallErr))
+		now := time.Now().UTC()
+		log.FinishedAt = &now
+		log.Status = StatusError
+		log.Error = err.Error()
+		return log, nil, err
 	}
 
 	satisfiedFn := s.Satisfied
@@ -392,6 +442,9 @@ func runModelItem(
 			return out, err
 		}
 
+		if corr != nil {
+			corr.Attempt = attempt
+		}
 		workerInput, err := buildWorkerInput(item.Key, item.Payload, corr)
 		if err != nil {
 			return out, Fatal(fmt.Errorf("stage %q item %q build input: %w", s.Name, item.Key, err))
@@ -429,13 +482,14 @@ func runModelItem(
 		if callErr != nil {
 			execLog.Error = callErr.Error()
 			out.executions = append(out.executions, execLog)
+			out.lastCallErr = callErr
 			if IsFatal(callErr) || ctx.Err() != nil {
 				return out, callErr
 			}
-			corr = nil
 			continue
 		}
 
+		out.providerResponses++
 		execLog.Output = bytes.Clone(resp.Output)
 
 		if jsonErr := validateJSON("worker output", resp.Output); jsonErr != nil {
@@ -448,7 +502,6 @@ func runModelItem(
 			execLog.Error = jsonErr.Error()
 			out.executions = append(out.executions, execLog)
 			corr = &correctionPayload{
-				Attempt:             attempt + 1,
 				Kind:                v.Kind,
 				Location:            v.Location,
 				ImpactOrRequirement: v.ImpactOrRequirement,
@@ -461,7 +514,6 @@ func runModelItem(
 				execLog.Violation = cloneViolation(viol)
 				out.executions = append(out.executions, execLog)
 				corr = &correctionPayload{
-					Attempt:             attempt + 1,
 					Kind:                viol.Kind,
 					Location:            viol.Location,
 					ImpactOrRequirement: viol.ImpactOrRequirement,
@@ -483,15 +535,19 @@ func runModelItem(
 				if IsFatal(vErr) || ctx.Err() != nil {
 					return out, vErr
 				}
-				corr = nil
 				continue
 			}
 			if viol != nil {
-				v := normalizeMechanicalViolation(viol)
+				if err := validateViolation(viol, true); err != nil {
+					fatal := Fatal(fmt.Errorf("stage %q item %q validate returned invalid violation: %w", s.Name, item.Key, err))
+					execLog.Error = fatal.Error()
+					out.executions = append(out.executions, execLog)
+					return out, fatal
+				}
+				v := *viol
 				execLog.Violation = &v
 				out.executions = append(out.executions, execLog)
 				corr = &correctionPayload{
-					Attempt:             attempt + 1,
 					Kind:                v.Kind,
 					Location:            v.Location,
 					ImpactOrRequirement: v.ImpactOrRequirement,
@@ -509,9 +565,14 @@ func runModelItem(
 			return out, nil
 		}
 
-		verdict, revLogs, revUsage, revErr := runReview(ctx, rc, s, item, resp.Output, resp.Citations, reviewSysPrompt, reviewSchema)
+		verdict, revStats, revLogs, revUsage, revErr := runReview(ctx, rc, s, item, resp.Output, resp.Citations, reviewSysPrompt, reviewSchema)
 		out.executions = append(out.executions, revLogs...)
 		out.usage.Add(revUsage)
+		out.reviewAttempts += revStats.attempts
+		out.reviewResponses += revStats.providerResponses
+		if revStats.lastCallErr != nil {
+			out.lastReviewCallErr = revStats.lastCallErr
+		}
 		if revErr != nil {
 			if IsFatal(revErr) || ctx.Err() != nil {
 				return out, revErr
@@ -532,7 +593,6 @@ func runModelItem(
 		case DecisionRevise:
 			v := *verdict.Violation
 			corr = &correctionPayload{
-				Attempt:             attempt + 1,
 				Kind:                v.Kind,
 				Location:            v.Location,
 				ImpactOrRequirement: v.ImpactOrRequirement,
@@ -542,6 +602,12 @@ func runModelItem(
 	}
 
 	return out, nil
+}
+
+type reviewStats struct {
+	attempts          int
+	providerResponses int
+	lastCallErr       error
 }
 
 // runReview retries transient review transport or verdict-format errors independently
@@ -555,8 +621,9 @@ func runReview(
 	citations []string,
 	reviewSysPrompt string,
 	reviewSchema json.RawMessage,
-) (Verdict, []ExecutionLog, TokenUsage, error) {
+) (Verdict, reviewStats, []ExecutionLog, TokenUsage, error) {
 	var (
+		stats      reviewStats
 		logs       []ExecutionLog
 		totalUsage TokenUsage
 		corr       *correctionPayload
@@ -565,12 +632,15 @@ func runReview(
 
 	for attempt := 1; attempt <= rc.cfg.maxAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
-			return Verdict{}, logs, totalUsage, err
+			return Verdict{}, stats, logs, totalUsage, err
 		}
 
+		if corr != nil {
+			corr.Attempt = attempt
+		}
 		revInput, err := buildReviewInput(item.Key, item.Payload, workerOutput, citations, corr)
 		if err != nil {
-			return Verdict{}, logs, totalUsage, Fatal(fmt.Errorf("stage %q item %q build review input: %w", s.Name, item.Key, err))
+			return Verdict{}, stats, logs, totalUsage, Fatal(fmt.Errorf("stage %q item %q build review input: %w", s.Name, item.Key, err))
 		}
 
 		execLog := ExecutionLog{
@@ -581,6 +651,7 @@ func runReview(
 			Input:     bytes.Clone(revInput),
 		}
 
+		stats.attempts++
 		callCtx, cancel := context.WithTimeout(ctx, rc.cfg.callTimeout)
 		resp, callErr := s.Review.Connector.Call(callCtx, ModelRequest{
 			Role:         RoleReview,
@@ -603,14 +674,15 @@ func runReview(
 		if callErr != nil {
 			execLog.Error = callErr.Error()
 			logs = append(logs, execLog)
+			stats.lastCallErr = callErr
 			if IsFatal(callErr) || ctx.Err() != nil {
-				return Verdict{}, logs, totalUsage, callErr
+				return Verdict{}, stats, logs, totalUsage, callErr
 			}
 			lastErr = callErr
-			corr = nil
 			continue
 		}
 
+		stats.providerResponses++
 		execLog.Output = bytes.Clone(resp.Output)
 		verdict, decErr := decodeVerdict(resp.Output, s.Review.AllowDecline)
 		if decErr != nil {
@@ -618,7 +690,6 @@ func runReview(
 			logs = append(logs, execLog)
 			lastErr = decErr
 			corr = &correctionPayload{
-				Attempt:             attempt + 1,
 				Kind:                ViolationMechanical,
 				Location:            "verdict",
 				ImpactOrRequirement: decErr.Error(),
@@ -628,25 +699,11 @@ func runReview(
 
 		execLog.Verdict = &verdict
 		logs = append(logs, execLog)
-		return verdict, logs, totalUsage, nil
+		return verdict, stats, logs, totalUsage, nil
 	}
 
 	if lastErr == nil {
 		lastErr = fmt.Errorf("%w: review exhausted %d attempts", ErrInvalidVerdict, rc.cfg.maxAttempts)
 	}
-	return Verdict{}, logs, totalUsage, lastErr
-}
-
-func normalizeMechanicalViolation(v *Violation) Violation {
-	res := *v
-	if !res.Kind.isValid() {
-		res.Kind = ViolationMechanical
-	}
-	if strings.TrimSpace(res.Location) == "" {
-		res.Location = "output"
-	}
-	if strings.TrimSpace(res.ImpactOrRequirement) == "" {
-		res.ImpactOrRequirement = "mechanical validation failed"
-	}
-	return res
+	return Verdict{}, stats, logs, totalUsage, lastErr
 }

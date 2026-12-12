@@ -3,8 +3,10 @@ package cloudflare
 import (
 	"bytes"
 	"context"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -430,6 +432,9 @@ func postJSON(
 
 	resp, err := client.Do(req)
 	if err != nil {
+		if isPermanentTransportError(err) {
+			return nil, nil, ordo.Fatal(err)
+		}
 		return nil, nil, err
 	}
 	defer resp.Body.Close()
@@ -551,22 +556,27 @@ func snippet(b []byte) string {
 	return s
 }
 
-func dataURI(img ordo.Image) string {
-	mime := strings.TrimSpace(img.MIMEType)
-	if mime == "" {
-		mime = "image/png"
-	}
-	return "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(img.Data)
+func isPermanentTransportError(err error) bool {
+	var (
+		unknownAuth x509.UnknownAuthorityError
+		hostErr     x509.HostnameError
+		certInv     x509.CertificateInvalidError
+	)
+	return errors.As(err, &unknownAuth) || errors.As(err, &hostErr) || errors.As(err, &certInv)
 }
 
-func parseJSONOutput(text string) (json.RawMessage, error) {
-	trimmed := strings.TrimSpace(text)
-	if trimmed == "" {
-		return nil, fmt.Errorf("empty model output")
+func validateImages(imgs []ordo.Image) error {
+	for i, img := range imgs {
+		if strings.TrimSpace(img.MIMEType) == "" {
+			return ordo.Fatal(fmt.Errorf("%w: image[%d] mime_type is required", ordo.ErrInvalidConfig, i))
+		}
+		if len(img.Data) == 0 {
+			return ordo.Fatal(fmt.Errorf("%w: image[%d] data is required", ordo.ErrInvalidConfig, i))
+		}
 	}
-	raw := json.RawMessage(trimmed)
-	if !json.Valid(raw) {
-		return nil, fmt.Errorf("model output is not valid JSON: %s", snippet([]byte(trimmed)))
-	}
-	return raw, nil
+	return nil
+}
+
+func dataURI(img ordo.Image) string {
+	return "data:" + strings.TrimSpace(img.MIMEType) + ";base64," + base64.StdEncoding.EncodeToString(img.Data)
 }
